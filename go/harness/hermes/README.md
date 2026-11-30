@@ -44,7 +44,13 @@ code joins it, never the provider's text:
   provider's safety filter refused.
 - `Hermes turn failed: insufficient_credits` for a turn that the provider
   refused with HTTP 402, an empty prepaid balance. Hermes starts that error
-  with `HTTP 402:`. A 429 rate limit gets no reason.
+  with `HTTP 402:`.
+- `Hermes turn failed: scan_limit` for `HTTP 503:` with "scan work limit",
+  and `credential_block` for `HTTP 403:` with "credential pattern": the
+  egress scanner's denials.
+- `Hermes turn failed: rate_limit` for `HTTP 429:`, after Hermes's own
+  retries.
+- `Hermes turn failed: upstream_error` for any other `HTTP 5xx:`.
 
 ## Implemented support
 

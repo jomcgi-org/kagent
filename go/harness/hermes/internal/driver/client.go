@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -28,17 +29,37 @@ const ReasonContentPolicyBlocked = "content_policy_blocked"
 // ReasonInsufficientCredits is the failure reason for a turn the provider
 // refused for an empty prepaid balance: HTTP 402. Hermes 0.23.4 classifies a
 // 402 as billing and fails the turn with its error summary, which starts
-// with the status (agent/api_error_summary.py: "HTTP 402: <message>"). A 429
-// is a rate limit that Hermes retries; it is not this reason.
+// with the status (agent/api_error_summary.py: "HTTP 402: <message>").
 const ReasonInsufficientCredits = "insufficient_credits"
+
+// Reasons for other provider and egress statuses. Hermes fails the turn
+// with an error summary "HTTP <status>: <message>" after its own retries.
+// The homelab egress scanner denies a request with a 503 "request exceeds
+// scan work limit" or a 403 "request contains a credential pattern".
+const (
+	ReasonScanLimit       = "scan_limit"
+	ReasonCredentialBlock = "credential_block"
+	ReasonRateLimit       = "rate_limit"
+	ReasonUpstreamError   = "upstream_error"
+)
 
 // publicReasons are the Hermes failure reasons a TurnError may publish. Each
 // is a fixed code; the provider text after it is never published.
 var publicReasons = []string{ReasonContentPolicyBlocked}
 
-// statusReasons map the HTTP status that starts a Hermes error summary to
-// the reason a TurnError publishes for it.
-var statusReasons = map[string]string{"HTTP 402:": ReasonInsufficientCredits}
+// statusReasons map the HTTP status that starts a Hermes error summary, and
+// optional fixed text in the summary, to the reason a TurnError publishes
+// for it. The first match wins. The summary text is only matched, never
+// published.
+var statusReasons = []struct{ prefix, contains, reason string }{
+	{"HTTP 402:", "", ReasonInsufficientCredits},
+	{"HTTP 503:", "scan work limit", ReasonScanLimit},
+	{"HTTP 403:", "credential pattern", ReasonCredentialBlock},
+	{"HTTP 429:", "", ReasonRateLimit},
+}
+
+// serverStatus is an error summary with a 5xx status.
+var serverStatus = regexp.MustCompile(`^HTTP 5[0-9][0-9]:`)
 
 // TurnError is a Hermes turn that ended without a usable answer. Its status
 // and an allowlisted reason code are safe to publish; Detail comes from
@@ -55,10 +76,13 @@ func (e *TurnError) Reason() string {
 			return reason
 		}
 	}
-	for prefix, reason := range statusReasons {
-		if strings.HasPrefix(e.Detail, prefix) {
-			return reason
+	for _, m := range statusReasons {
+		if strings.HasPrefix(e.Detail, m.prefix) && strings.Contains(e.Detail, m.contains) {
+			return m.reason
 		}
+	}
+	if serverStatus.MatchString(e.Detail) {
+		return ReasonUpstreamError
 	}
 	return ""
 }
