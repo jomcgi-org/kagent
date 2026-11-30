@@ -304,19 +304,35 @@ func TestTurnErrorPublishesOnlyAllowlistedReasons(t *testing.T) {
 		"provider said content_policy_blocked: nested": "",
 		// An empty prepaid balance (402) is published; its text is not.
 		"HTTP 402: Insufficient credits. Top up in the console": ReasonInsufficientCredits,
-		// A rate limit, another status or a 402 inside the text is not.
-		"HTTP 429: Rate limit exceeded.": "",
-		"HTTP 4020: odd":                 "",
-		"upstream said HTTP 402: nested": "",
-		"HTTP 403: Key lacks permission": "",
-		"":                               "",
+		// Egress scanner denials, a rate limit and a provider 5xx are too.
+		"HTTP 503: request exceeds scan work limit":       ReasonScanLimit,
+		"HTTP 403: request contains a credential pattern": ReasonCredentialBlock,
+		"HTTP 429: Rate limit exceeded.":                  ReasonRateLimit,
+		"HTTP 503: Service Unavailable":                   ReasonUpstreamError,
+		"HTTP 500: Internal error":                        ReasonUpstreamError,
+		"HTTP 529: Overloaded":                            ReasonUpstreamError,
+		// Another status, or a status or scanner text inside the text, is not.
+		"HTTP 4020: odd":                          "",
+		"HTTP 5000: odd":                          "",
+		"upstream said HTTP 402: nested":          "",
+		"upstream said HTTP 503: scan work limit": "",
+		"HTTP 403: Key lacks permission":          "",
+		"HTTP 400: credential pattern":            "",
+		"HTTP 404: Not found":                     "",
+		"":                                        "",
 	} {
 		turnErr := &TurnError{Status: "failed", Detail: detail}
 		require.Equal(t, want, turnErr.Reason(), detail)
 		require.NotContains(t, turnErr.Public(), "Cyber", detail)
 		require.NotContains(t, turnErr.Public(), "Top up", detail)
+		require.NotContains(t, turnErr.Public(), "request", detail)
+		require.NotContains(t, turnErr.Public(), "HTTP", detail)
 	}
 	require.Equal(t, "Hermes turn failed: insufficient_credits", (&TurnError{Status: "failed", Detail: "HTTP 402: no credits"}).Public())
+	require.Equal(t, "Hermes turn failed: scan_limit", (&TurnError{Status: "failed", Detail: "HTTP 503: request exceeds scan work limit"}).Public())
+	require.Equal(t, "Hermes turn failed: credential_block", (&TurnError{Status: "failed", Detail: "HTTP 403: request contains a credential pattern"}).Public())
+	require.Equal(t, "Hermes turn failed: rate_limit", (&TurnError{Status: "failed", Detail: "HTTP 429: slow down"}).Public())
+	require.Equal(t, "Hermes turn failed: upstream_error", (&TurnError{Status: "failed", Detail: "HTTP 502: Bad gateway"}).Public())
 	// Only a failed turn carries a reason.
 	require.Equal(t, "Hermes turn was cancelled", (&TurnError{Status: "cancelled", Detail: "content_policy_blocked: x"}).Public())
 }
