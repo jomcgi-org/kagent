@@ -662,6 +662,17 @@ func TestRunSendsTheAnswerWhenNothingStreamed(t *testing.T) {
 	require.Equal(t, "echo: plain", sink.text.String())
 }
 
+// A turn that calls a tool before any text streams only the answer, after
+// Hermes' blank line: the outcome holds no second copy.
+func TestRunSendsAToolFirstAnswerOnce(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	sink := &recordingSink{}
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "tool first", ContinuationID: "kagent-fixed"}, sink)
+	require.NoError(t, err)
+	require.Equal(t, runtime.Outcome{}, outcome)
+	require.Equal(t, "\n\necho: tool first", sink.text.String())
+}
+
 // A gateway that starts the stream and then sends only keepalives is stopped
 // at the client timeout, as one that never answers is.
 func TestRunStopsAGatewayThatStallsMidStream(t *testing.T) {
@@ -808,4 +819,16 @@ func TestClientRespondSendsImagesAsInputImageParts(t *testing.T) {
 		map[string]any{"type": "input_image", "image_url": "data:image/png;base64,iVBORw=="},
 		map[string]any{"type": "input_image", "image_url": "data:image/jpeg;base64,/9g="},
 	}}}, seenBody["input"])
+}
+
+// The text after a tool call starts with one blank line: Hermes' own, or
+// the driver's when Hermes sends none.
+func TestTextStreamSeparatesTheTextAfterAToolCall(t *testing.T) {
+	for _, after := range []string{"answer", "\n\nanswer"} {
+		sink := &recordingSink{}
+		s := &textStream{sink: sink}
+		s.write(Text{Delta: "note"})
+		s.write(Text{Delta: after, Break: true})
+		require.Equal(t, "note\n\nanswer", sink.text.String(), after)
+	}
 }

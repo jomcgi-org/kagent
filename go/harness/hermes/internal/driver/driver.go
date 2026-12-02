@@ -295,7 +295,9 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 			return runtime.Outcome{}, stream.err
 		}
 	}
-	if stream.text.String() == result.Text {
+	// Hermes starts the text after a tool call with a blank line and strips
+	// the settled answer, so only the trimmed texts compare.
+	if strings.TrimSpace(stream.text.String()) == strings.TrimSpace(result.Text) {
 		// The streamed text is the answer: no second copy.
 		return runtime.Outcome{}, nil
 	}
@@ -320,7 +322,10 @@ func (s *textStream) write(t Text) {
 		return
 	}
 	text := t.Delta
-	if t.Break && s.wrote {
+	if t.Break && s.wrote && !strings.HasPrefix(text, "\n") {
+		// Hermes 0.23.4 starts the text after a tool round with "\n\n"
+		// itself (agent/stream_delivery.py); this covers a version that
+		// does not.
 		text = "\n\n" + text
 	}
 	s.err = s.sink.TextDelta(runtime.TextDelta{Text: text})

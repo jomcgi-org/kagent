@@ -414,11 +414,16 @@ func writeStream(w io.Writer, id, status, text, settled string) {
 	case strings.HasPrefix(text, "echo: plain"):
 		// Like a provider that sends the whole answer at the end: Hermes
 		// streams no delta and the settled response holds the answer.
+	case strings.HasPrefix(text, "echo: tool first"):
+		// A tool call before any text. Like Hermes, the text after a tool
+		// round starts with a blank line.
+		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)
+		delta("\n\n" + text)
 	case text != "":
 		delta("thinking")
 		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)
 		half := len(text) / 2
-		delta(text[:half])
+		delta("\n\n" + text[:half])
 		delta(text[half:])
 	case strings.Contains(settled, "content_policy_blocked"):
 		delta("partial ")
