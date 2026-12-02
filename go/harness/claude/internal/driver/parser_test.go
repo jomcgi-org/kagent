@@ -12,7 +12,7 @@ import (
 	"github.com/kagent-dev/kagent/go/harness/claude/config"
 )
 
-const pinnedClaudeVersion = "2.1.285"
+const pinnedClaudeVersion = "2.1.329"
 
 func TestParseJSONLStreamingAndDeduplication(t *testing.T) {
 	b, err := os.ReadFile("../../testdata/stream-success.jsonl")
