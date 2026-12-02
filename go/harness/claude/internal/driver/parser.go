@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kagent-dev/kagent/go/harness/runtime"
 	"github.com/kagent-dev/kagent/go/pkg/logging"
@@ -344,6 +345,10 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		// Claude Code writes a failed request as a "<synthetic>" assistant message with these set.
 		IsAPIErrorMessage bool   `json:"is_api_error_message"`
 		Error             string `json:"error"`
+		// A failed result names its cause here; error subtypes other than
+		// success have no result text, only errors.
+		TerminalReason string   `json:"terminal_reason"`
+		Errors         []string `json:"errors"`
 	}
 	if err := json.Unmarshal(line, &envelope); err != nil {
 		return fmt.Errorf("decode Claude event: %w", err)
@@ -401,11 +406,36 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 			if message == "" {
 				message = "Claude execution failed"
 			}
-			return emit(Event{Kind: EventFailed, SafeMessage: message})
+			return emit(Event{Kind: EventFailed, SafeMessage: message, Detail: resultDetail(envelope.Subtype, envelope.TerminalReason, envelope.Result, envelope.Errors)})
 		}
 		return emit(Event{Kind: EventCompleted, SessionID: envelope.SessionID})
 	}
 	return nil
+}
+
+// maxResultDetail bounds the failed result text that a process error quotes.
+const maxResultDetail = 1024
+
+// resultDetail describes a failed result for the error of a process that
+// exits non-zero after it, which otherwise quotes only stderr: Claude Code
+// writes the cause of a failed turn to its result, not to stderr.
+func resultDetail(subtype, terminalReason, result string, errs []string) string {
+	detail := "result subtype=" + subtype
+	if terminalReason != "" {
+		detail += " terminal_reason=" + terminalReason
+	}
+	text := strings.Join(strings.Fields(strings.Join(append([]string{result}, errs...), " ")), " ")
+	if len(text) > maxResultDetail {
+		cut := len(text) - maxResultDetail
+		for cut < len(text) && !utf8.RuneStart(text[cut]) {
+			cut++
+		}
+		text = "..." + text[cut:]
+	}
+	if text != "" {
+		detail += ": " + text
+	}
+	return detail
 }
 
 func (p *parser) countEmitted(emit func(Event) error) func(Event) error {

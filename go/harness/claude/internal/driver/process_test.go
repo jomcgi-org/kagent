@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -296,5 +297,60 @@ func TestToolCallSplitsTheMCPName(t *testing.T) {
 				t.Errorf("call = %+v, want server %q and tool %q", call, tc.server, tc.tool)
 			}
 		})
+	}
+}
+
+func TestProcessDriverFailedResultExitIncludesResult(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		result string
+		want   []string
+	}{
+		{
+			name:   "API error",
+			result: `{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"API Error: 400 the request was refused"}`,
+			want:   []string{"result subtype=success terminal_reason=api_error: API Error: 400 the request was refused"},
+		},
+		{
+			name:   "error subtype",
+			result: `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["first","second\nline"]}`,
+			want:   []string{"result subtype=error_during_execution: first second line"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			executable := filepath.Join(dir, "claude")
+			script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-1111-4111-8111-111111111111\"}' '" + test.result + "'\nexit 1\n"
+			if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			d := NewProcessDriver(ProcessConfig{
+				Executable: executable, Workspace: dir,
+				MaxEventBytes: 4096, MaxStderrBytes: 1024, InterruptGrace: time.Second,
+			})
+			_, err := d.Run(t.Context(), runtime.Turn{Prompt: "hello"}, &recordingSink{})
+			if err == nil || !strings.HasPrefix(err.Error(), "claude exited with an error: exit status 1") {
+				t.Fatalf("Run() error = %v, want the exit error", err)
+			}
+			for _, want := range test.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Run() error = %q, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResultDetailKeepsTheEnd(t *testing.T) {
+	long := strings.Repeat("é", maxResultDetail) + " the cause"
+	got := resultDetail("success", "", long, nil)
+	if !strings.HasSuffix(got, " the cause") || !strings.HasPrefix(got, "result subtype=success: ...") {
+		t.Fatalf("resultDetail() = %q", got)
+	}
+	if text := strings.TrimPrefix(got, "result subtype=success: ..."); len(text) > maxResultDetail || !utf8.ValidString(text) {
+		t.Fatalf("resultDetail() text has %d bytes, valid UTF-8 %v", len(text), utf8.ValidString(text))
+	}
+	if got := resultDetail("error_max_turns", "max_turns", "", nil); got != "result subtype=error_max_turns terminal_reason=max_turns" {
+		t.Fatalf("resultDetail() = %q", got)
 	}
 }

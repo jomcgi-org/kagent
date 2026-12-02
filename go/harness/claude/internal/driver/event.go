@@ -30,6 +30,9 @@ type Event struct {
 	ToolError    bool
 	Metadata     map[string]any
 	SafeMessage  string
-	Deferred     *DeferredTool
-	ModelCall    *runtime.ModelCall
+	// Detail describes a failed result for logs: its subtype, terminal
+	// reason and text. It is not shown to the caller.
+	Detail    string
+	Deferred  *DeferredTool
+	ModelCall *runtime.ModelCall
 }
