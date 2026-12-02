@@ -44,7 +44,15 @@ func request(taskID a2atype.TaskID, contextID, text string) *a2asrv.ExecutorCont
 
 func collect(t *testing.T, executor a2asrv.AgentExecutor, reqCtx *a2asrv.ExecutorContext) (string, a2atype.TaskState) {
 	t.Helper()
-	var text string
+	text, _, state := collectAnswer(t, executor, reqCtx)
+	return text, state
+}
+
+// collectAnswer returns the streamed text, the completed status message's
+// text, and the last state.
+func collectAnswer(t *testing.T, executor a2asrv.AgentExecutor, reqCtx *a2asrv.ExecutorContext) (string, string, a2atype.TaskState) {
+	t.Helper()
+	var text, answer string
 	var state a2atype.TaskState
 	for event, err := range executor.Execute(t.Context(), reqCtx) {
 		require.NoError(t, err)
@@ -55,9 +63,14 @@ func collect(t *testing.T, executor a2asrv.AgentExecutor, reqCtx *a2asrv.Executo
 			}
 		case *a2atype.TaskStatusUpdateEvent:
 			state = e.Status.State
+			if state == a2atype.TaskStateCompleted && e.Status.Message != nil {
+				for _, part := range e.Status.Message.Parts {
+					answer += part.Text()
+				}
+			}
 		}
 	}
-	return text, state
+	return text, answer, state
 }
 
 // The executor speaks kagent's private A2A contract through the shared
@@ -68,9 +81,12 @@ func TestExecutorRunsTurnsThroughHermes(t *testing.T) {
 	raw := testConfig(t)
 	exec, closer, err := New(t.Context(), Config{ConfigJSON: raw, DataDir: dataDir, Environment: os.Environ(), Output: &bytes.Buffer{}})
 	require.NoError(t, err)
-	text, state := collect(t, exec, request("task-1", "context-a", "hello"))
+	// The text streams as Hermes writes it, the progress note before a tool
+	// call included; the completed status carries the answer alone.
+	text, answer, state := collectAnswer(t, exec, request("task-1", "context-a", "hello"))
 	require.Equal(t, a2atype.TaskStateCompleted, state)
-	require.Equal(t, "echo: hello", text)
+	require.Equal(t, "thinking\n\necho: hello", text)
+	require.Equal(t, "echo: hello", answer)
 	text, state = collect(t, exec, request("task-2", "context-b", "fail"))
 	require.Equal(t, a2atype.TaskStateFailed, state)
 	require.Empty(t, text)

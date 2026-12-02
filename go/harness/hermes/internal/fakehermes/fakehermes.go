@@ -36,6 +36,7 @@ type Request struct {
 	Conversation   string `json:"conversation"`
 	Previous       string `json:"previous_response_id"`
 	Store          bool   `json:"store"`
+	Stream         bool   `json:"stream"`
 }
 
 // Requests reads the calls the fake recorded under home.
@@ -137,6 +138,7 @@ func serve() error {
 			Conversation string `json:"conversation"`
 			Previous     string `json:"previous_response_id"`
 			Store        bool   `json:"store"`
+			Stream       bool   `json:"stream"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -145,7 +147,7 @@ func serve() error {
 		recorded := Request{
 			Authorization: r.Header.Get("Authorization"), SessionKey: r.Header.Get("X-Hermes-Session-Key"),
 			IdempotencyKey: r.Header.Get("Idempotency-Key"), Input: body.Input, Instructions: body.Instructions,
-			Conversation: body.Conversation, Previous: body.Previous, Store: body.Store,
+			Conversation: body.Conversation, Previous: body.Previous, Store: body.Store, Stream: body.Stream,
 		}
 		line, _ := json.Marshal(recorded)
 		mu.Lock()
@@ -186,6 +188,11 @@ func serve() error {
 				http.Error(w, `{"error":{"message":"admission_conflict"}}`, http.StatusConflict)
 				return
 			}
+			if body.Stream {
+				// Hermes replays a record without its text deltas.
+				writeStream(w, seen.Response, "", "", seen.Body)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(seen.Body))
 			return
@@ -220,6 +227,10 @@ func serve() error {
 		}
 		if err := st.save(storePath); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if body.Stream {
+			writeStream(w, id, status, text, out)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -347,6 +358,46 @@ func SeedConversation(home, conversation string, history []string) error {
 	st.Responses[id] = history
 	st.Conversations[conversation] = id
 	return st.save(path)
+}
+
+// writeStream answers like Hermes' streamed /v1/responses: the created
+// event, then the text as it is written, then the settled response. Like
+// Hermes, a progress note before a tool call streams as text of the answer
+// item; a refused turn has streamed some text before it fails.
+func writeStream(w http.ResponseWriter, id, status, text, settled string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	flusher, _ := w.(http.Flusher)
+	event := func(name, data string) {
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	delta := func(text string) {
+		encoded, _ := json.Marshal(text)
+		event("response.output_text.delta", `{"type":"response.output_text.delta","delta":`+string(encoded)+`}`)
+	}
+	_, _ = w.Write([]byte(": keepalive\n\n"))
+	event("response.created", fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress","output":[]}}`, id))
+	switch {
+	case text != "":
+		delta("thinking")
+		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)
+		half := len(text) / 2
+		delta(text[:half])
+		delta(text[half:])
+	case strings.Contains(settled, "content_policy_blocked"):
+		delta("partial ")
+	}
+	var settledStatus struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal([]byte(settled), &settledStatus)
+	name := "response." + settledStatus.Status
+	if settledStatus.Status != "failed" && settledStatus.Status != "incomplete" && settledStatus.Status != "cancelled" {
+		name = "response.completed"
+	}
+	event(name, `{"type":"`+name+`","response":`+settled+`}`)
 }
 
 func responseBody(id, status, text, extra string) string {

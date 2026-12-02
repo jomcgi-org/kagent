@@ -3,8 +3,13 @@
 The Hermes Harness compiles an `api.kagent.dev/v1alpha3` `AgentTemplate` into a
 compiler-owned Hermes configuration and runs one Hermes Agent `0.23.4`
 `hermes gateway` process with only its API server enabled, on loopback. Each
-public A2A Task is one non-streaming `POST /v1/responses` call. The Hermes
-session store stays in the Actor's `DurableDir`.
+public A2A Task is one streamed `POST /v1/responses` call: each text delta
+becomes a text artifact update as Hermes writes it, and the completed task's
+status message carries the settled answer. The streamed text can hold the
+progress notes Hermes writes before a tool call; the answer leaves them out.
+A failed task keeps the text it streamed, so a client shows a turn's text
+only when the task completes. The Hermes session store stays in the Actor's
+`DurableDir`.
 
 Select it with `spec.hermes: {}` on a `Harness`. Kagent publishes no Hermes
 image, so the Harness must set `spec.workload.image` to an image that holds
@@ -30,8 +35,10 @@ private A2A (gRPC) -> runtime/a2a executor -> driver.Run
   -> POST 127.0.0.1:<port>/v1/responses   (Bearer <random key>,
        X-Hermes-Session-Key = Actor session key,
        previous_response_id = chain head, or conversation = session key,
-       Idempotency-Key = kagent-task-<task ID>, store = true)
-  <- completed | incomplete  -> one text artifact, task completed,
+       Idempotency-Key = kagent-task-<task ID>, store = true,
+       stream = true)
+  <- response.output_text.delta ... -> text artifact updates
+  <- completed | incomplete  -> task completed, status message = answer,
                                 chain head = this response
   <- failed | cancelled | any other status -> task failed (no polling),
                                 chain head unchanged

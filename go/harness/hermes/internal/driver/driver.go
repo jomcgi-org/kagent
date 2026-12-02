@@ -1,5 +1,5 @@
 // Package driver runs Hermes Agent's API server and maps one runtime turn to
-// one non-streaming /v1/responses call.
+// one streamed /v1/responses call.
 package driver
 
 import (
@@ -212,16 +212,18 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	}
 	start := d.now()
 	req := request{SessionKey: sessionKey, IdempotencyKey: idempotencyKey, Instructions: d.cfg.Instructions, Input: input, Images: turn.Images, PreviousResponseID: base}
-	result, err := c.respond(ctx, req)
+	stream := &textStream{sink: sink}
+	result, err := c.respond(ctx, req, stream.write)
 	if errors.Is(err, errPreviousNotFound) {
 		// The response store evicted the head. Continue by conversation name,
-		// under another idempotency key: the request body differs.
+		// under another idempotency key: the request body differs. Hermes
+		// refuses the first call before it streams any text.
 		logging.FromContext(ctx).WarnContext(ctx, "Hermes no longer holds the chain head; continuing the conversation by name", "response", base)
 		base, req.PreviousResponseID = "", ""
 		if req.IdempotencyKey != "" {
 			req.IdempotencyKey += "-conversation"
 		}
-		result, err = c.respond(ctx, req)
+		result, err = c.respond(ctx, req, stream.write)
 	}
 	if result.Usage != nil {
 		// Hermes reports one total for the turn, which can span several model
@@ -261,6 +263,8 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 					logging.FromContext(ctx).WarnContext(ctx, "Could not delete the refused Hermes turn", "response", result.ID, "error", err)
 				}
 			}
+			// Text streamed before the failure stays in the task's artifacts;
+			// the failed status tells a client not to show it.
 			return runtime.Outcome{Failure: &runtime.Failure{Message: turnErr.Public()}}, nil
 		}
 		return runtime.Outcome{}, err
@@ -277,10 +281,41 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		// turn can never put its content in the next session.
 		d.memory.PushHandoff(ctx)
 	}
-	if err := sink.TextDelta(runtime.TextDelta{Text: result.Text}); err != nil {
-		return runtime.Outcome{}, err
+	if stream.err != nil {
+		return runtime.Outcome{}, stream.err
 	}
-	return runtime.Outcome{}, nil
+	if !stream.wrote {
+		// Hermes streamed no text, as when it replays a record a plain call
+		// made: the answer is the turn's only text.
+		if err := sink.TextDelta(runtime.TextDelta{Text: result.Text}); err != nil {
+			return runtime.Outcome{}, err
+		}
+	}
+	// The streamed text can hold progress notes before a tool call, which
+	// the answer leaves out, so the completed task carries the answer too.
+	return runtime.Outcome{Answer: result.Text}, nil
+}
+
+// textStream forwards Hermes' text fragments to the sink as they arrive. A
+// blank line separates the text after a tool call from the note before it.
+// After a sink error it forwards nothing more, and the turn still runs to
+// its end, so its chain head and handoff are saved as for any answered turn.
+type textStream struct {
+	sink  runtime.EventSink
+	wrote bool
+	err   error
+}
+
+func (s *textStream) write(t Text) {
+	if s.err != nil || t.Delta == "" {
+		return
+	}
+	text := t.Delta
+	if t.Break && s.wrote {
+		text = "\n\n" + text
+	}
+	s.err = s.sink.TextDelta(runtime.TextDelta{Text: text})
+	s.wrote = true
 }
 
 // Close stops the gateway.

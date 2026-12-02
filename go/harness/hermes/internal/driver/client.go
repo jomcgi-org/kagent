@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -151,6 +152,9 @@ type responsesRequest struct {
 	Input        any    `json:"input"`
 	Instructions string `json:"instructions,omitempty"`
 	Store        bool   `json:"store"`
+	// Stream asks for Server-Sent Events: text deltas as the model writes
+	// them, then the settled response.
+	Stream bool `json:"stream"`
 	// Hermes refuses a request with both fields.
 	Conversation       string `json:"conversation,omitempty"`
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
@@ -218,18 +222,30 @@ func validSessionKey(key string) bool {
 	return true
 }
 
-// respond runs one turn with one non-streaming /v1/responses call.
+// Text is one fragment of the answer as the model writes it. Break is true
+// on the first fragment after a tool call: the text before the call was a
+// progress note, not the answer.
+type Text struct {
+	Delta string
+	Break bool
+}
+
+// respond runs one turn with one streamed /v1/responses call. It calls
+// onText with each text fragment as Hermes streams it, and returns when the
+// turn settles. The answer is the settled response's, never the fragments':
+// they also hold the progress notes the answer leaves out. onText may be nil.
 //
 // The session key goes in SessionKeyHeader. The turn chains to
 // r.PreviousResponseID, or else the session key names the `conversation`:
 // at v0.23.4 the header alone scopes the session but does not replay its
 // transcript. The idempotency key makes a retry of the same task return the
-// first result. A TurnError returns with the usage Hermes reported.
-func (c *client) respond(ctx context.Context, r request) (reply, error) {
+// first result; Hermes keeps one record for a streamed and a plain call. A
+// TurnError returns with the usage Hermes reported.
+func (c *client) respond(ctx context.Context, r request, onText func(Text)) (reply, error) {
 	if !validSessionKey(r.SessionKey) {
 		return reply{}, fmt.Errorf("invalid Hermes session key")
 	}
-	payload := responsesRequest{Input: responsesInput(r), Instructions: r.Instructions, Store: true, PreviousResponseID: r.PreviousResponseID}
+	payload := responsesRequest{Input: responsesInput(r), Instructions: r.Instructions, Store: true, Stream: true, PreviousResponseID: r.PreviousResponseID}
 	if r.PreviousResponseID == "" {
 		payload.Conversation = r.SessionKey
 	}
@@ -242,6 +258,7 @@ func (c *client) respond(ctx context.Context, r request) (reply, error) {
 		return reply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set(SessionKeyHeader, r.SessionKey)
 	if r.IdempotencyKey != "" {
@@ -252,6 +269,15 @@ func (c *client) respond(ctx context.Context, r request) (reply, error) {
 		return reply{}, fmt.Errorf("call Hermes: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && isEventStream(resp.Header.Get("Content-Type")) {
+		out, err := c.readStream(resp.Body, onText)
+		if err != nil {
+			return reply{}, err
+		}
+		return settle(out)
+	}
+	// Hermes answers a refused request, before any turn starts, with one
+	// JSON body.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(c.maxBytes)+1))
 	if err != nil {
 		return reply{}, fmt.Errorf("read Hermes response: %w", err)
@@ -274,6 +300,106 @@ func (c *client) respond(ctx context.Context, r request) (reply, error) {
 	if decodeErr != nil {
 		return reply{}, fmt.Errorf("decode Hermes response: %w", decodeErr)
 	}
+	return settle(out)
+}
+
+func isEventStream(contentType string) bool {
+	media, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(media), "text/event-stream")
+}
+
+// streamEvent is the part of a Responses stream event the client reads.
+type streamEvent struct {
+	Type  string `json:"type"`
+	Delta string `json:"delta"`
+	Item  struct {
+		Type string `json:"type"`
+	} `json:"item"`
+	Response *responsesBody `json:"response"`
+}
+
+// readStream reads Hermes' Responses events until the turn settles and
+// returns the settled response: the body of the response.completed,
+// response.incomplete, response.failed or response.cancelled event, which
+// is the same as a plain call's. One event is at most maxBytes; the stream
+// has no total bound, as it holds each tool result more than once.
+func (c *client) readStream(body io.Reader, onText func(Text)) (responsesBody, error) {
+	reader := bufio.NewReader(body)
+	var data bytes.Buffer
+	pendingBreak := false
+	for {
+		line, err := readLine(reader, c.maxBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return responsesBody{}, fmt.Errorf("Hermes stream ended before the turn settled")
+			}
+			return responsesBody{}, fmt.Errorf("read Hermes stream: %w", err)
+		}
+		if line != "" {
+			// Comments (": keepalive"), event names and ids carry nothing
+			// the event's own type does not.
+			if value, ok := strings.CutPrefix(line, "data:"); ok {
+				if data.Len()+len(value) > c.maxBytes {
+					return responsesBody{}, fmt.Errorf("Hermes stream event larger than %d bytes", c.maxBytes)
+				}
+				if data.Len() > 0 {
+					data.WriteByte('\n')
+				}
+				data.WriteString(strings.TrimPrefix(value, " "))
+			}
+			continue
+		}
+		if data.Len() == 0 {
+			continue
+		}
+		var event streamEvent
+		err = json.Unmarshal(data.Bytes(), &event)
+		data.Reset()
+		if err != nil {
+			return responsesBody{}, fmt.Errorf("decode Hermes stream event: %w", err)
+		}
+		switch event.Type {
+		case "response.output_text.delta":
+			if event.Delta != "" && onText != nil {
+				onText(Text{Delta: event.Delta, Break: pendingBreak})
+			}
+			if event.Delta != "" {
+				pendingBreak = false
+			}
+		case "response.output_item.added":
+			if event.Item.Type == "function_call" {
+				pendingBreak = true
+			}
+		case "response.completed", "response.incomplete", "response.failed", "response.cancelled":
+			if event.Response == nil {
+				return responsesBody{}, fmt.Errorf("Hermes %s event has no response", event.Type)
+			}
+			return *event.Response, nil
+		}
+	}
+}
+
+// readLine reads one line without its line ending, refusing a line longer
+// than limit.
+func readLine(r *bufio.Reader, limit int) (string, error) {
+	var line []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return "", err
+		}
+		if len(line)+len(chunk) > limit {
+			return "", fmt.Errorf("Hermes stream line larger than %d bytes", limit)
+		}
+		line = append(line, chunk...)
+		if !isPrefix {
+			return string(line), nil
+		}
+	}
+}
+
+// settle maps a settled Responses body to the turn's answer or TurnError.
+func settle(out responsesBody) (reply, error) {
 	result := reply{ID: out.ID, Model: out.Model, Status: out.Status, Usage: out.Usage}
 	switch out.Status {
 	case "completed", "incomplete":
