@@ -60,12 +60,14 @@ type parseItem struct {
 }
 
 type processSession struct {
-	command   *exec.Cmd
-	items     <-chan parseItem
-	stopEmit  chan struct{}
-	wait      <-chan error
-	stderr    *utils.BoundedBuffer
-	terminal  *runtime.Outcome
+	command  *exec.Cmd
+	items    <-chan parseItem
+	stopEmit chan struct{}
+	wait     <-chan error
+	stderr   *utils.BoundedBuffer
+	terminal *runtime.Outcome
+	// failure describes a failed result (Event.Detail).
+	failure   string
 	sessionID string
 	deferred  *DeferredTool
 	stopOnce  sync.Once
@@ -384,6 +386,7 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 					}
 					if outcome != nil {
 						session.terminal = outcome
+						session.failure = item.event.Detail
 					}
 					continue
 				}
@@ -400,7 +403,13 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 				return runtime.Outcome{}, item.err
 			}
 			if waitErr := <-session.wait; waitErr != nil {
-				return runtime.Outcome{}, fmt.Errorf("claude exited with an error: %w: %s", waitErr, session.stderr.String())
+				// Claude Code exits 1 after a failed result and writes its cause
+				// only to that result, so stderr is often empty.
+				stderr := strings.TrimSpace(session.stderr.String())
+				if session.failure != "" {
+					return runtime.Outcome{}, fmt.Errorf("claude exited with an error: %w: %s; %s", waitErr, stderr, session.failure)
+				}
+				return runtime.Outcome{}, fmt.Errorf("claude exited with an error: %w: %s", waitErr, stderr)
 			}
 			if session.terminal == nil {
 				return runtime.Outcome{}, fmt.Errorf("claude process exited without a terminal result")
