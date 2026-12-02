@@ -5,6 +5,7 @@ import (
 
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	guestpb "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	apiv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/api/v1"
@@ -146,5 +147,7 @@ func runtimeMethodPolicies() MethodPolicies {
 		runtimev1.MemoryService_AddSession_FullMethodName:      auth.AccessRuntime,
 		runtimev1.MemoryService_AddSessionBatch_FullMethodName: auth.AccessRuntime,
 		runtimev1.MemoryService_Search_FullMethodName:          auth.AccessRuntime,
+		// Runtimes send spans to the controller's trace relay.
+		collectortracev1.TraceService_Export_FullMethodName: auth.AccessRuntime,
 	}
 }

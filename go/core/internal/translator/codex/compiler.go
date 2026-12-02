@@ -73,6 +73,9 @@ func (c *Compiler) Compile(ctx context.Context, input *translator.HarnessInput) 
 	// resource, so a user-supplied resource marker is never required.
 	runtimeTelemetry := telemetryConfig.RuntimeTelemetry(
 		tracing.RuntimeCodex, input.AgentName, template.Namespace, model.Spec)
+	// The harness sends its spans to the controller over the control plane
+	// route, which its egress already allows.
+	runtimeTelemetry.Relay = c.settings.GetTraceRelay().GetEnabled()
 
 	provider, providerEnvironment, egress, err := c.compileProvider(ctx, input.Root.ResolvedModelConfig)
 	if err != nil {

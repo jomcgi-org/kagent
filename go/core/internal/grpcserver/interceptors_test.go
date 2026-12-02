@@ -9,6 +9,7 @@ import (
 
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/google/uuid"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -219,9 +220,11 @@ func TestA2AShareAuthorizationIsDelegatedToGateway(t *testing.T) {
 
 func TestCallerWithoutRuntimeBindingCannotAccessRuntimeStorage(t *testing.T) {
 	provider := &testAuthenticator{session: &testSession{principal: pkgauth.Principal{ID: "user"}}}
-	_, err := authenticate(t.Context(), runtimev1.TaskStoreService_GetTask_FullMethodName, provider, nil, DefaultMethodPolicies(), nil, nil)
-	if status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("caller without runtime binding authorized runtime storage: %v", err)
+	for _, method := range []string{runtimev1.TaskStoreService_GetTask_FullMethodName, collectortracev1.TraceService_Export_FullMethodName} {
+		_, err := authenticate(t.Context(), method, provider, nil, DefaultMethodPolicies(), nil, nil)
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("caller without runtime binding authorized %s: %v", method, err)
+		}
 	}
 }
 

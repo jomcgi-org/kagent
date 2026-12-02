@@ -277,5 +277,15 @@ Controller overrides apply only to the controller. Managed runtimes use
 supports `controller.env` and `controller.envFrom` for controller OTEL and
 external SDK inputs. See [telemetry](telemetry.md) for exporter and capture details.
 
+`runtimeDefaults.traceRelay` sends Codex harness spans to the controller in
+place of a collector. The harness exports OTLP over its control plane route
+with the placeholder credential that Substrate replaces with the actor's JWT.
+The controller accepts spans only from a verified runtime actor, keeps an
+attribute allowlist (no message content, tool arguments or results, user
+identity, trace state, or status messages), sets `service.name` to
+`traceRelay.serviceName` (default `kagent-harness`) and `kagent.session.id` to
+the actor's Session, and exports them to `traceRelay.exporter`. Runtimes then
+need no route to the collector.
+
 Other remaining public env interfaces are registered in `go/core/pkg/env`: provider credentials, SDK trust, `KUBECONFIG`, UI settings,
 and test inputs. Application settings have no env fallback.

@@ -397,6 +397,28 @@ message RuntimeDefaultsConfig {
   // Per-agent runtime limits, in Kubernetes quantity notation.
   optional string cpu = 8 [(buf.validate.field).string.min_len = 1];
   optional string memory = 9 [(buf.validate.field).string.min_len = 1];
+  TraceRelayConfig trace_relay = 10;
+}
+
+// TraceRelayConfig sends harness spans to the controller instead of a
+// collector. A Codex harness exports its spans over its control plane
+// connection. The controller accepts them only from a verified runtime actor,
+// keeps allowlisted attributes, sets service.name, and exports them with its
+// own exporter. Runtimes need no route to the collector.
+message TraceRelayConfig {
+  option (buf.validate.message).cel = {
+    id: "trace_relay.exporter"
+    message: "trace_relay.exporter is required when trace_relay.enabled is true"
+    expression: "!this.enabled || has(this.exporter)"
+  };
+  bool enabled = 1;
+  // The controller's destination for relayed spans.
+  OTLPConfig exporter = 2;
+  // The service.name of every relayed span. Defaults to kagent-harness.
+  optional string service_name = 3 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 128
+  }];
 }
 
 // BuiltinToolsConfig configures built-in tools independently of skills.
