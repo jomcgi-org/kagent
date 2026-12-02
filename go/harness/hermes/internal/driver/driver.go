@@ -177,6 +177,9 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 		}
 		return runtime.Outcome{}, err
 	}
+	// Every A2A turn has a task ID. Without one, Hermes keeps no durable
+	// record, and its settled answer can then hold the progress note before
+	// a tool call.
 	var idempotencyKey string
 	if turn.TaskID != "" {
 		idempotencyKey = "kagent-task-" + turn.TaskID
@@ -287,12 +290,17 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 	if !stream.wrote {
 		// Hermes streamed no text, as when it replays a record a plain call
 		// made: the answer is the turn's only text.
-		if err := sink.TextDelta(runtime.TextDelta{Text: result.Text}); err != nil {
-			return runtime.Outcome{}, err
+		stream.write(Text{Delta: result.Text})
+		if stream.err != nil {
+			return runtime.Outcome{}, stream.err
 		}
 	}
-	// The streamed text can hold progress notes before a tool call, which
-	// the answer leaves out, so the completed task carries the answer too.
+	if stream.text.String() == result.Text {
+		// The streamed text is the answer: no second copy.
+		return runtime.Outcome{}, nil
+	}
+	// The streamed text holds progress notes before a tool call, which the
+	// answer leaves out, so the completed task carries the answer too.
 	return runtime.Outcome{Answer: result.Text}, nil
 }
 
@@ -303,6 +311,7 @@ func (d *Driver) Run(ctx context.Context, turn runtime.Turn, sink runtime.EventS
 type textStream struct {
 	sink  runtime.EventSink
 	wrote bool
+	text  strings.Builder
 	err   error
 }
 
@@ -315,6 +324,7 @@ func (s *textStream) write(t Text) {
 		text = "\n\n" + text
 	}
 	s.err = s.sink.TextDelta(runtime.TextDelta{Text: text})
+	s.text.WriteString(text)
 	s.wrote = true
 }
 

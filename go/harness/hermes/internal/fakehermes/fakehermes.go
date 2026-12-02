@@ -4,8 +4,10 @@
 package fakehermes
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -164,6 +166,24 @@ func serve() error {
 			}
 			return
 		}
+		if body.Input == "stall" {
+			// Like a hung Hermes turn: the stream starts, then only keepalives.
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stall\",\"status\":\"in_progress\"}}\n\n"))
+			tick := time.NewTicker(100 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-tick.C:
+					_, _ = w.Write([]byte(": keepalive\n\n"))
+				}
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if !backed() {
@@ -188,8 +208,14 @@ func serve() error {
 				http.Error(w, `{"error":{"message":"admission_conflict"}}`, http.StatusConflict)
 				return
 			}
+			if body.Stream && seen.Stream != "" {
+				// Hermes replays a streamed call's record frame by frame.
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(seen.Stream))
+				return
+			}
 			if body.Stream {
-				// Hermes replays a record without its text deltas.
+				// A plain call's record replays without text deltas.
 				writeStream(w, seen.Response, "", "", seen.Body)
 				return
 			}
@@ -222,15 +248,20 @@ func serve() error {
 			st.Conversations[body.Conversation] = id
 		}
 		out := responseBody(id, status, text, extra)
+		var frames bytes.Buffer
+		if body.Stream {
+			writeStream(&frames, id, status, text, out)
+		}
 		if recorded.IdempotencyKey != "" {
-			st.Keys[recorded.IdempotencyKey] = replay{Fingerprint: fingerprint, Body: out, Response: id}
+			st.Keys[recorded.IdempotencyKey] = replay{Fingerprint: fingerprint, Body: out, Response: id, Stream: frames.String()}
 		}
 		if err := st.save(storePath); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if body.Stream {
-			writeStream(w, id, status, text, out)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write(frames.Bytes())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -291,6 +322,8 @@ type replay struct {
 	Fingerprint string
 	Body        string
 	Response    string
+	// Stream holds a streamed call's frames.
+	Stream string
 }
 
 // store is the fake's response store. It lives in a file, so a new gateway
@@ -364,14 +397,12 @@ func SeedConversation(home, conversation string, history []string) error {
 // event, then the text as it is written, then the settled response. Like
 // Hermes, a progress note before a tool call streams as text of the answer
 // item; a refused turn has streamed some text before it fails.
-func writeStream(w http.ResponseWriter, id, status, text, settled string) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	flusher, _ := w.(http.Flusher)
+func writeStream(w io.Writer, id, status, text, settled string) {
+	if rw, ok := w.(http.ResponseWriter); ok {
+		rw.Header().Set("Content-Type", "text/event-stream")
+	}
 	event := func(name, data string) {
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
-		if flusher != nil {
-			flusher.Flush()
-		}
 	}
 	delta := func(text string) {
 		encoded, _ := json.Marshal(text)
@@ -380,6 +411,9 @@ func writeStream(w http.ResponseWriter, id, status, text, settled string) {
 	_, _ = w.Write([]byte(": keepalive\n\n"))
 	event("response.created", fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress","output":[]}}`, id))
 	switch {
+	case strings.HasPrefix(text, "echo: plain"):
+		// Like a provider that sends the whole answer at the end: Hermes
+		// streams no delta and the settled response holds the answer.
 	case text != "":
 		delta("thinking")
 		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)

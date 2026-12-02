@@ -637,18 +637,44 @@ func TestRunContinuesByNameWhenTheHeadIsGone(t *testing.T) {
 	require.Equal(t, &chainHead{ResponseID: "resp_1", TaskID: "t1", IdempotencyKey: "kagent-task-t1-conversation"}, head)
 
 	// A retry of that task resends the fallback request, so Hermes replays
-	// it and does not run the turn twice. A replay streams no text, so the
-	// answer is the turn's only text.
+	// it and does not run the turn twice. Hermes replays the streamed
+	// call's frames, text deltas included.
 	sink = &recordingSink{}
 	outcome, err = d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, sink)
 	require.NoError(t, err)
 	require.Equal(t, "echo: hello", outcome.Answer)
-	require.Equal(t, "echo: hello", sink.text.String())
+	require.Equal(t, "thinking\n\necho: hello", sink.text.String())
 	requests, err = fakehermes.Requests(home)
 	require.NoError(t, err)
 	require.Len(t, requests, 3)
 	require.Equal(t, requests[1], requests[2])
 	require.Len(t, fakehermes.StoredResponses(home), 1, "the retry must not run the turn again")
+}
+
+// A turn that streams no text sends the answer as its one text delta, and
+// text that is the answer gets no second copy in the outcome.
+func TestRunSendsTheAnswerWhenNothingStreamed(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	sink := &recordingSink{}
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "plain", ContinuationID: "kagent-fixed"}, sink)
+	require.NoError(t, err)
+	require.Equal(t, runtime.Outcome{}, outcome)
+	require.Equal(t, "echo: plain", sink.text.String())
+}
+
+// A gateway that starts the stream and then sends only keepalives is stopped
+// at the client timeout, as one that never answers is.
+func TestRunStopsAGatewayThatStallsMidStream(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	d.http.Timeout = time.Second
+	_, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "stall", ContinuationID: "kagent-fixed"}, &recordingSink{})
+	var timeout net.Error
+	require.ErrorAs(t, err, &timeout)
+	require.True(t, timeout.Timeout())
+	d.mu.Lock()
+	stopped := d.gateway == nil
+	d.mu.Unlock()
+	require.True(t, stopped, "a stalled gateway must be stopped")
 }
 
 type failingSink struct{ recordingSink }
