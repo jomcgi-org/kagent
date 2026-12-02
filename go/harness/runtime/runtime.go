@@ -168,10 +168,16 @@ type PendingTurn interface {
 
 // Outcome describes why a runtime operation stopped producing events. Failure
 // ends the turn, Pending returns a durable continuation awaiting input, and an
-// empty Outcome is successful completion. Failure and Pending are exclusive.
+// Outcome with neither is successful completion. Failure and Pending are
+// exclusive.
 type Outcome struct {
 	Failure *Failure
 	Pending PendingTurn
+	// Answer, on successful completion, is the turn's final answer when the
+	// streamed text also holds other text, such as progress notes before a
+	// tool call. The completed task's status message carries it. Empty
+	// publishes no status message.
+	Answer string
 }
 
 // InputRequest is one structured request that parks a native turn.

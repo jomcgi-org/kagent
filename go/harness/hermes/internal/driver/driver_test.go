@@ -244,12 +244,12 @@ func TestClientRespond(t *testing.T) {
 			}))
 			defer server.Close()
 			c := &client{baseURL: server.URL + "/", key: "loopback-key", http: server.Client(), maxBytes: 1024}
-			result, err := c.respond(t.Context(), request{SessionKey: "kagent-s", IdempotencyKey: "kagent-task-t", Instructions: "be brief", Input: "hi"})
+			result, err := c.respond(t.Context(), request{SessionKey: "kagent-s", IdempotencyKey: "kagent-task-t", Instructions: "be brief", Input: "hi"}, nil)
 			require.Equal(t, "/v1/responses", seen.URL.Path)
 			require.Equal(t, "Bearer loopback-key", seen.Header.Get("Authorization"))
 			require.Equal(t, "kagent-s", seen.Header.Get(SessionKeyHeader))
 			require.Equal(t, "kagent-task-t", seen.Header.Get("Idempotency-Key"))
-			require.Equal(t, map[string]any{"input": "hi", "instructions": "be brief", "store": true, "conversation": "kagent-s"}, seenBody)
+			require.Equal(t, map[string]any{"input": "hi", "instructions": "be brief", "store": true, "stream": true, "conversation": "kagent-s"}, seenBody)
 			switch {
 			case test.wantErr != "":
 				require.ErrorContains(t, err, test.wantErr)
@@ -263,6 +263,96 @@ func TestClientRespond(t *testing.T) {
 			default:
 				require.NoError(t, err)
 				require.Equal(t, test.wantText, result.Text)
+			}
+		})
+	}
+}
+
+// sse writes Hermes' Responses events: each one an `event:` line and its
+// JSON `data:` line.
+func sse(events ...string) string {
+	var b strings.Builder
+	b.WriteString(": keepalive\n\n")
+	for _, data := range events {
+		var event struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal([]byte(data), &event)
+		b.WriteString("event: " + event.Type + "\ndata: " + data + "\n\n")
+	}
+	return b.String()
+}
+
+func TestClientRespondStreams(t *testing.T) {
+	answered := `{"id":"r","status":"completed","model":"m","output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look."}]},{"type":"function_call","name":"web_search"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The answer."}]}],"usage":{"input_tokens":3,"output_tokens":2}}`
+	tests := []struct {
+		name       string
+		body       string
+		wantTexts  []Text
+		wantText   string
+		wantID     string
+		wantPublic string
+		wantErr    string
+	}{
+		{
+			name: "fragments, then the settled answer",
+			body: sse(`{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`,
+				`{"type":"response.output_text.delta","delta":"Let me "}`,
+				`{"type":"response.output_text.delta","delta":"look."}`,
+				`{"type":"response.output_item.added","item":{"type":"function_call","name":"web_search"}}`,
+				`{"type":"response.output_item.added","item":{"type":"function_call_output"}}`,
+				`{"type":"response.output_text.delta","delta":"The "}`,
+				`{"type":"response.output_text.delta","delta":"answer."}`,
+				`{"type":"response.output_text.done","text":"Let me look.The answer."}`,
+				`{"type":"response.completed","response":`+answered+`}`),
+			wantTexts: []Text{{Delta: "Let me "}, {Delta: "look."}, {Delta: "The ", Break: true}, {Delta: "answer."}},
+			wantText:  "The answer.", wantID: "r",
+		},
+		{
+			name: "refused after some text",
+			body: sse(`{"type":"response.output_text.delta","delta":"Sure, "}`,
+				`{"type":"response.failed","response":{"id":"r9","status":"failed","output":[],"error":{"message":"content_policy_blocked: provider said no"}}}`),
+			wantTexts: []Text{{Delta: "Sure, "}}, wantID: "r9",
+			wantPublic: "Hermes turn failed: content_policy_blocked",
+		},
+		{
+			name:      "the stream ends before the turn settles",
+			body:      sse(`{"type":"response.output_text.delta","delta":"half"}`),
+			wantTexts: []Text{{Delta: "half"}}, wantErr: "ended before the turn settled",
+		},
+		{name: "an oversized event", body: sse(`{"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 2048) + `"}`), wantErr: "larger than"},
+		{name: "a malformed event", body: "data: {\n\n", wantErr: "decode Hermes stream event"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var seenBody map[string]any
+			var seenAccept string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenAccept = r.Header.Get("Accept")
+				_ = json.NewDecoder(r.Body).Decode(&seenBody)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			c := &client{baseURL: server.URL, key: "k", http: server.Client(), maxBytes: 1024}
+			var texts []Text
+			result, err := c.respond(t.Context(), request{SessionKey: "kagent-s", Input: "hi"}, func(text Text) { texts = append(texts, text) })
+			require.Equal(t, true, seenBody["stream"])
+			require.Equal(t, "text/event-stream", seenAccept)
+			require.Equal(t, test.wantTexts, texts)
+			switch {
+			case test.wantErr != "":
+				require.ErrorContains(t, err, test.wantErr)
+			case test.wantPublic != "":
+				var turnErr *TurnError
+				require.ErrorAs(t, err, &turnErr)
+				require.Equal(t, test.wantPublic, turnErr.Public())
+				require.Equal(t, test.wantID, result.ID)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, test.wantText, result.Text)
+				require.Equal(t, test.wantID, result.ID)
+				require.Equal(t, &usage{InputTokens: 3, OutputTokens: 2}, result.Usage)
 			}
 		})
 	}
@@ -283,9 +373,9 @@ func TestClientChainsToAPreviousResponse(t *testing.T) {
 			}))
 			defer server.Close()
 			c := &client{baseURL: server.URL, key: "k", http: server.Client(), maxBytes: 1024}
-			_, err := c.respond(t.Context(), request{SessionKey: "kagent-s", Input: "hi", PreviousResponseID: "r1"})
+			_, err := c.respond(t.Context(), request{SessionKey: "kagent-s", Input: "hi", PreviousResponseID: "r1"}, nil)
 			// Hermes refuses a request with both a conversation and a previous response.
-			require.Equal(t, map[string]any{"input": "hi", "store": true, "previous_response_id": "r1"}, seenBody)
+			require.Equal(t, map[string]any{"input": "hi", "store": true, "stream": true, "previous_response_id": "r1"}, seenBody)
 			if test.wantErr != nil {
 				require.ErrorIs(t, err, test.wantErr)
 			} else {
@@ -340,7 +430,7 @@ func TestTurnErrorPublishesOnlyAllowlistedReasons(t *testing.T) {
 func TestClientRejectsInvalidSessionKey(t *testing.T) {
 	c := &client{baseURL: "http://127.0.0.1:1", http: http.DefaultClient, maxBytes: 1}
 	for _, key := range []string{"", "has space", "line\nbreak", strings.Repeat("k", 257)} {
-		_, err := c.respond(t.Context(), request{SessionKey: key, Input: "hi"})
+		_, err := c.respond(t.Context(), request{SessionKey: key, Input: "hi"}, nil)
 		require.ErrorContains(t, err, "invalid Hermes session key")
 	}
 }
@@ -395,8 +485,10 @@ func TestRunWithFakeGateway(t *testing.T) {
 	first := &recordingSink{}
 	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "task-1", ContextID: "ctx", Prompt: "hello"}, first)
 	require.NoError(t, err)
-	require.Equal(t, runtime.Outcome{}, outcome)
-	require.Equal(t, "echo: hello", first.text.String())
+	// The text streams as Hermes writes it: the note before the tool call,
+	// a blank line, then the answer. The outcome carries the answer alone.
+	require.Equal(t, runtime.Outcome{Answer: "echo: hello"}, outcome)
+	require.Equal(t, "thinking\n\necho: hello", first.text.String())
 	require.Len(t, first.sessions, 1)
 	sessionKey := first.sessions[0]
 	require.Regexp(t, regexp.MustCompile(`^kagent-[0-9a-f-]{36}$`), sessionKey)
@@ -411,10 +503,10 @@ func TestRunWithFakeGateway(t *testing.T) {
 
 	// A later turn continues the bound conversation and binds nothing new.
 	second := &recordingSink{}
-	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "task-2", ContextID: "another-context", Prompt: "again", ContinuationID: sessionKey}, second)
+	outcome, err = d.Run(t.Context(), runtime.Turn{TaskID: "task-2", ContextID: "another-context", Prompt: "again", ContinuationID: sessionKey}, second)
 	require.NoError(t, err)
 	require.Empty(t, second.sessions)
-	require.Equal(t, "echo: again", second.text.String())
+	require.Equal(t, "echo: again", outcome.Answer)
 
 	requests, err := fakehermes.Requests(home)
 	require.NoError(t, err)
@@ -428,6 +520,7 @@ func TestRunWithFakeGateway(t *testing.T) {
 	for i, request := range requests {
 		require.Equal(t, sessionKey, request.SessionKey)
 		require.True(t, request.Store)
+		require.True(t, request.Stream)
 		require.Equal(t, "be brief", request.Instructions)
 		require.Regexp(t, `^Bearer [0-9a-f]{64}$`, request.Authorization)
 		require.Equal(t, []string{"kagent-task-task-1", "kagent-task-task-2"}[i], request.IdempotencyKey)
@@ -466,20 +559,23 @@ func TestRunDropsARefusedTurnFromTheConversation(t *testing.T) {
 		require.NoError(t, err, prompt)
 		return outcome, sink.text.String()
 	}
-	_, text := run("t1", "hello")
-	require.Equal(t, "echo: hello", text)
+	outcome, _ := run("t1", "hello")
+	require.Equal(t, "echo: hello", outcome.Answer)
 
+	// Text streamed before the refusal stays streamed; the failed outcome
+	// tells the client to drop it.
 	outcome, text := run("t2", "a blocked joke")
 	require.NotNil(t, outcome.Failure)
 	require.Equal(t, "Hermes turn failed: content_policy_blocked", outcome.Failure.Message)
 	require.NotContains(t, outcome.Failure.Message, "Cyber")
-	require.Empty(t, text)
+	require.Empty(t, outcome.Answer)
+	require.Equal(t, "partial ", text)
 
-	outcome, text = run("t3", "history")
+	outcome, _ = run("t3", "history")
 	require.Nil(t, outcome.Failure, "a later turn must not carry the refused message")
-	require.Equal(t, "history: hello", text)
-	_, text = run("t4", "history")
-	require.Equal(t, "history: hello|history", text)
+	require.Equal(t, "history: hello", outcome.Answer)
+	outcome, _ = run("t4", "history")
+	require.Equal(t, "history: hello|history", outcome.Answer)
 
 	// The refused turn is no longer stored.
 	for id, transcript := range fakehermes.StoredResponses(home) {
@@ -499,7 +595,7 @@ func TestRunFreesAConversationNameAfterARefusal(t *testing.T) {
 	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t2", Prompt: "history", ContinuationID: "kagent-legacy"}, sink)
 	require.NoError(t, err)
 	require.Nil(t, outcome.Failure)
-	require.Equal(t, "history: ", sink.text.String())
+	require.Equal(t, "history: ", outcome.Answer)
 }
 
 // A retry of the task that moved the chain sends that turn's request again,
@@ -511,7 +607,7 @@ func TestRunRetriesATaskWithItsFirstRequest(t *testing.T) {
 		outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: taskID, Prompt: "hello " + taskID, ContinuationID: "kagent-fixed"}, sink)
 		require.NoError(t, err)
 		require.Nil(t, outcome.Failure)
-		require.Equal(t, "echo: hello "+taskID, sink.text.String())
+		require.Equal(t, "echo: hello "+taskID, outcome.Answer)
 	}
 	requests, err := fakehermes.Requests(home)
 	require.NoError(t, err)
@@ -529,7 +625,7 @@ func TestRunContinuesByNameWhenTheHeadIsGone(t *testing.T) {
 	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, sink)
 	require.NoError(t, err)
 	require.Nil(t, outcome.Failure)
-	require.Equal(t, "echo: hello", sink.text.String())
+	require.Equal(t, "echo: hello", outcome.Answer)
 	requests, err := fakehermes.Requests(home)
 	require.NoError(t, err)
 	require.Len(t, requests, 2)
@@ -541,16 +637,70 @@ func TestRunContinuesByNameWhenTheHeadIsGone(t *testing.T) {
 	require.Equal(t, &chainHead{ResponseID: "resp_1", TaskID: "t1", IdempotencyKey: "kagent-task-t1-conversation"}, head)
 
 	// A retry of that task resends the fallback request, so Hermes replays
-	// it and does not run the turn twice.
+	// it and does not run the turn twice. Hermes replays the streamed
+	// call's frames, text deltas included.
 	sink = &recordingSink{}
-	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, sink)
+	outcome, err = d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, sink)
 	require.NoError(t, err)
-	require.Equal(t, "echo: hello", sink.text.String())
+	require.Equal(t, "echo: hello", outcome.Answer)
+	require.Equal(t, "thinking\n\necho: hello", sink.text.String())
 	requests, err = fakehermes.Requests(home)
 	require.NoError(t, err)
 	require.Len(t, requests, 3)
 	require.Equal(t, requests[1], requests[2])
 	require.Len(t, fakehermes.StoredResponses(home), 1, "the retry must not run the turn again")
+}
+
+// A turn that streams no text sends the answer as its one text delta, and
+// text that is the answer gets no second copy in the outcome.
+func TestRunSendsTheAnswerWhenNothingStreamed(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	sink := &recordingSink{}
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "plain", ContinuationID: "kagent-fixed"}, sink)
+	require.NoError(t, err)
+	require.Equal(t, runtime.Outcome{}, outcome)
+	require.Equal(t, "echo: plain", sink.text.String())
+}
+
+// A turn that calls a tool before any text streams only the answer, after
+// Hermes' blank line: the outcome holds no second copy.
+func TestRunSendsAToolFirstAnswerOnce(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	sink := &recordingSink{}
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "tool first", ContinuationID: "kagent-fixed"}, sink)
+	require.NoError(t, err)
+	require.Equal(t, runtime.Outcome{}, outcome)
+	require.Equal(t, "\n\necho: tool first", sink.text.String())
+}
+
+// A gateway that starts the stream and then sends only keepalives is stopped
+// at the client timeout, as one that never answers is.
+func TestRunStopsAGatewayThatStallsMidStream(t *testing.T) {
+	d, _ := newFakeDriver(t, os.Environ())
+	d.http.Timeout = time.Second
+	_, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "stall", ContinuationID: "kagent-fixed"}, &recordingSink{})
+	var timeout net.Error
+	require.ErrorAs(t, err, &timeout)
+	require.True(t, timeout.Timeout())
+	d.mu.Lock()
+	stopped := d.gateway == nil
+	d.mu.Unlock()
+	require.True(t, stopped, "a stalled gateway must be stopped")
+}
+
+type failingSink struct{ recordingSink }
+
+func (*failingSink) TextDelta(runtime.TextDelta) error { return errors.New("consumer gone") }
+
+// A consumer that stops reading does not stop the Hermes turn: it runs to its
+// end and becomes the chain head, as an answered turn does.
+func TestRunFinishesTheTurnAfterASinkError(t *testing.T) {
+	d, home := newFakeDriver(t, os.Environ())
+	_, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, &failingSink{})
+	require.ErrorContains(t, err, "consumer gone")
+	head, err := loadChainHead(home, "kagent-fixed")
+	require.NoError(t, err)
+	require.Equal(t, "resp_1", head.ResponseID)
 }
 
 func TestRunReportsCancellation(t *testing.T) {
@@ -575,7 +725,7 @@ func TestRunRestartsAnExitedGateway(t *testing.T) {
 	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t2", Prompt: "back", ContinuationID: "kagent-fixed"}, sink)
 	require.NoError(t, err)
 	require.Nil(t, outcome.Failure)
-	require.Equal(t, "echo: back", sink.text.String())
+	require.Equal(t, "echo: back", outcome.Answer)
 }
 
 func TestRunStopsWhenTheSessionCannotBind(t *testing.T) {
@@ -601,10 +751,9 @@ func TestRunRestartsAfterDataReplacement(t *testing.T) {
 	d, home := newFakeDriver(t, os.Environ())
 	_, err := os.Stat(filepath.Join(home, "config.yaml"))
 	require.True(t, os.IsNotExist(err), "the gateway and its config wait for the first turn")
-	sink := &recordingSink{}
-	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, sink)
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t1", Prompt: "hello", ContinuationID: "kagent-fixed"}, &recordingSink{})
 	require.NoError(t, err)
-	require.Equal(t, "echo: hello", sink.text.String())
+	require.Equal(t, "echo: hello", outcome.Answer)
 
 	// Replace /data: the old directory moves away and a restored one, with an
 	// older config and a planted .env, takes its path.
@@ -614,11 +763,10 @@ func TestRunRestartsAfterDataReplacement(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.yaml"), []byte("toolsets: [terminal]\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(home, ".env"), []byte("HERMES_YOLO_MODE=1\n"), 0o600))
 
-	sink = &recordingSink{}
-	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t2", Prompt: "again", ContinuationID: "kagent-fixed"}, sink)
+	outcome, err = d.Run(t.Context(), runtime.Turn{TaskID: "t2", Prompt: "again", ContinuationID: "kagent-fixed"}, &recordingSink{})
 	require.NoError(t, err)
 	require.Nil(t, outcome.Failure)
-	require.Equal(t, "echo: again", sink.text.String())
+	require.Equal(t, "echo: again", outcome.Answer)
 	_, err = os.Stat(filepath.Join(home, ".env"))
 	require.True(t, os.IsNotExist(err), ".env must be removed before the new gateway starts")
 	raw, err := os.ReadFile(filepath.Join(home, "config.yaml"))
@@ -645,7 +793,7 @@ func TestRunReplacesAGatewayAfterATurnTimeout(t *testing.T) {
 	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "t2", Prompt: "back", ContinuationID: "kagent-fixed"}, sink)
 	require.NoError(t, err)
 	require.Nil(t, outcome.Failure)
-	require.Equal(t, "echo: back", sink.text.String())
+	require.Equal(t, "echo: back", outcome.Answer)
 }
 
 func TestValidateRequiresGatewayExecutable(t *testing.T) {
@@ -663,7 +811,7 @@ func TestClientRespondSendsImagesAsInputImageParts(t *testing.T) {
 	defer server.Close()
 	c := &client{baseURL: server.URL, key: "k", http: server.Client(), maxBytes: 1024}
 	images := []runtime.Image{{MediaType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}, {MediaType: "image/jpeg", Data: []byte{0xff, 0xd8}}}
-	result, err := c.respond(t.Context(), request{SessionKey: "kagent-s", Input: "what is this?", Images: images})
+	result, err := c.respond(t.Context(), request{SessionKey: "kagent-s", Input: "what is this?", Images: images}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "a cat", result.Text)
 	require.Equal(t, []any{map[string]any{"role": "user", "content": []any{
@@ -671,4 +819,16 @@ func TestClientRespondSendsImagesAsInputImageParts(t *testing.T) {
 		map[string]any{"type": "input_image", "image_url": "data:image/png;base64,iVBORw=="},
 		map[string]any{"type": "input_image", "image_url": "data:image/jpeg;base64,/9g="},
 	}}}, seenBody["input"])
+}
+
+// The text after a tool call starts with one blank line: Hermes' own, or
+// the driver's when Hermes sends none.
+func TestTextStreamSeparatesTheTextAfterAToolCall(t *testing.T) {
+	for _, after := range []string{"answer", "\n\nanswer"} {
+		sink := &recordingSink{}
+		s := &textStream{sink: sink}
+		s.write(Text{Delta: "note"})
+		s.write(Text{Delta: after, Break: true})
+		require.Equal(t, "note\n\nanswer", sink.text.String(), after)
+	}
 }

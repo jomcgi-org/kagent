@@ -407,9 +407,9 @@ func TestRunSyncsMemoryAroundEachTurn(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	sink := &recordingSink{}
-	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "1", Prompt: "recall"}, sink)
+	outcome, err := d.Run(t.Context(), runtime.Turn{TaskID: "1", Prompt: "recall"}, sink)
 	require.NoError(t, err)
-	require.Equal(t, "memory: Joe runs the homelab", sink.text.String(), "the turn sees the vault's copy")
+	require.Equal(t, "memory: Joe runs the homelab", outcome.Answer, "the turn sees the vault's copy")
 
 	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "2", Prompt: "remember Joe likes Skye", ContinuationID: sink.sessions[0]}, &recordingSink{})
 	require.NoError(t, err)
@@ -421,10 +421,9 @@ func TestRunSyncsMemoryAroundEachTurn(t *testing.T) {
 	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "3", Prompt: "remember Joe walks the Cuillin", ContinuationID: sink.sessions[0]}, &recordingSink{})
 	require.NoError(t, err)
 	vault.setDown(false)
-	third := &recordingSink{}
-	_, err = d.Run(t.Context(), runtime.Turn{TaskID: "4", Prompt: "recall", ContinuationID: sink.sessions[0]}, third)
+	outcome, err = d.Run(t.Context(), runtime.Turn{TaskID: "4", Prompt: "recall", ContinuationID: sink.sessions[0]}, &recordingSink{})
 	require.NoError(t, err)
-	require.Equal(t, "memory: "+entries("Joe runs the homelab", "Joe likes Skye", "Joe walks the Cuillin"), third.text.String())
+	require.Equal(t, "memory: "+entries("Joe runs the homelab", "Joe likes Skye", "Joe walks the Cuillin"), outcome.Answer)
 	got, _ = vault.get("MEMORY.md")
 	require.Equal(t, entries("Joe runs the homelab", "Joe likes Skye", "Joe walks the Cuillin"), got)
 }

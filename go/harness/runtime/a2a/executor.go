@@ -406,7 +406,12 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 		if outcome.Failure == nil {
 			result = tracing.Result{TaskState: string(a2atype.TaskStateCompleted)}
 			endInvocation()
-			yield(a2atype.NewStatusUpdateEvent(reqCtx, a2atype.TaskStateCompleted, nil), nil)
+			var answer *a2atype.Message
+			if outcome.Answer != "" {
+				answer = taskMessage(reqCtx, outcome.Answer)
+				apia2a.SetTimelinePosition(answer, sink.nextTimelinePosition())
+			}
+			yield(a2atype.NewStatusUpdateEvent(reqCtx, a2atype.TaskStateCompleted, answer), nil)
 			return
 		}
 		result = tracing.Result{TaskState: string(a2atype.TaskStateFailed), Error: "runtime_failure"}

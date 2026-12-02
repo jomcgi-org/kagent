@@ -4,8 +4,10 @@
 package fakehermes
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,6 +38,7 @@ type Request struct {
 	Conversation   string `json:"conversation"`
 	Previous       string `json:"previous_response_id"`
 	Store          bool   `json:"store"`
+	Stream         bool   `json:"stream"`
 }
 
 // Requests reads the calls the fake recorded under home.
@@ -137,6 +140,7 @@ func serve() error {
 			Conversation string `json:"conversation"`
 			Previous     string `json:"previous_response_id"`
 			Store        bool   `json:"store"`
+			Stream       bool   `json:"stream"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -145,7 +149,7 @@ func serve() error {
 		recorded := Request{
 			Authorization: r.Header.Get("Authorization"), SessionKey: r.Header.Get("X-Hermes-Session-Key"),
 			IdempotencyKey: r.Header.Get("Idempotency-Key"), Input: body.Input, Instructions: body.Instructions,
-			Conversation: body.Conversation, Previous: body.Previous, Store: body.Store,
+			Conversation: body.Conversation, Previous: body.Previous, Store: body.Store, Stream: body.Stream,
 		}
 		line, _ := json.Marshal(recorded)
 		mu.Lock()
@@ -161,6 +165,24 @@ func serve() error {
 			case <-time.After(30 * time.Second):
 			}
 			return
+		}
+		if body.Input == "stall" {
+			// Like a hung Hermes turn: the stream starts, then only keepalives.
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stall\",\"status\":\"in_progress\"}}\n\n"))
+			tick := time.NewTicker(100 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-tick.C:
+					_, _ = w.Write([]byte(": keepalive\n\n"))
+				}
+			}
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -184,6 +206,17 @@ func serve() error {
 		if seen, ok := st.Keys[recorded.IdempotencyKey]; ok && recorded.IdempotencyKey != "" {
 			if seen.Fingerprint != fingerprint {
 				http.Error(w, `{"error":{"message":"admission_conflict"}}`, http.StatusConflict)
+				return
+			}
+			if body.Stream && seen.Stream != "" {
+				// Hermes replays a streamed call's record frame by frame.
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(seen.Stream))
+				return
+			}
+			if body.Stream {
+				// A plain call's record replays without text deltas.
+				writeStream(w, seen.Response, "", "", seen.Body)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -215,11 +248,20 @@ func serve() error {
 			st.Conversations[body.Conversation] = id
 		}
 		out := responseBody(id, status, text, extra)
+		var frames bytes.Buffer
+		if body.Stream {
+			writeStream(&frames, id, status, text, out)
+		}
 		if recorded.IdempotencyKey != "" {
-			st.Keys[recorded.IdempotencyKey] = replay{Fingerprint: fingerprint, Body: out, Response: id}
+			st.Keys[recorded.IdempotencyKey] = replay{Fingerprint: fingerprint, Body: out, Response: id, Stream: frames.String()}
 		}
 		if err := st.save(storePath); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write(frames.Bytes())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -280,6 +322,8 @@ type replay struct {
 	Fingerprint string
 	Body        string
 	Response    string
+	// Stream holds a streamed call's frames.
+	Stream string
 }
 
 // store is the fake's response store. It lives in a file, so a new gateway
@@ -347,6 +391,52 @@ func SeedConversation(home, conversation string, history []string) error {
 	st.Responses[id] = history
 	st.Conversations[conversation] = id
 	return st.save(path)
+}
+
+// writeStream answers like Hermes' streamed /v1/responses: the created
+// event, then the text as it is written, then the settled response. Like
+// Hermes, a progress note before a tool call streams as text of the answer
+// item; a refused turn has streamed some text before it fails.
+func writeStream(w io.Writer, id, status, text, settled string) {
+	if rw, ok := w.(http.ResponseWriter); ok {
+		rw.Header().Set("Content-Type", "text/event-stream")
+	}
+	event := func(name, data string) {
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data)
+	}
+	delta := func(text string) {
+		encoded, _ := json.Marshal(text)
+		event("response.output_text.delta", `{"type":"response.output_text.delta","delta":`+string(encoded)+`}`)
+	}
+	_, _ = w.Write([]byte(": keepalive\n\n"))
+	event("response.created", fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress","output":[]}}`, id))
+	switch {
+	case strings.HasPrefix(text, "echo: plain"):
+		// Like a provider that sends the whole answer at the end: Hermes
+		// streams no delta and the settled response holds the answer.
+	case strings.HasPrefix(text, "echo: tool first"):
+		// A tool call before any text. Like Hermes, the text after a tool
+		// round starts with a blank line.
+		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)
+		delta("\n\n" + text)
+	case text != "":
+		delta("thinking")
+		event("response.output_item.added", `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`)
+		half := len(text) / 2
+		delta("\n\n" + text[:half])
+		delta(text[half:])
+	case strings.Contains(settled, "content_policy_blocked"):
+		delta("partial ")
+	}
+	var settledStatus struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal([]byte(settled), &settledStatus)
+	name := "response." + settledStatus.Status
+	if settledStatus.Status != "failed" && settledStatus.Status != "incomplete" && settledStatus.Status != "cancelled" {
+		name = "response.completed"
+	}
+	event(name, `{"type":"`+name+`","response":`+settled+`}`)
 }
 
 func responseBody(id, status, text, extra string) string {

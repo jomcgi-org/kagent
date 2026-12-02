@@ -136,6 +136,40 @@ func TestExecuteStreamsCompletesAndPersistsSession(t *testing.T) {
 	}
 }
 
+// A completed turn's Answer is its status message; without one, the status
+// carries no message.
+func TestExecuteCompletesWithTheOutcomeAnswer(t *testing.T) {
+	for answer, want := range map[string]string{"final": "final", "": ""} {
+		executor, err := New(fakeRunner{run: func(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
+			if err := sink.TextDelta(runtime.TextDelta{Text: "note\n\nfinal"}); err != nil {
+				return runtime.Outcome{}, err
+			}
+			return runtime.Outcome{Answer: answer}, nil
+		}}, &fakeContinuation{data: testSessionID}, tracing.RuntimeTelemetry{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, errs := collect(executor.Execute(t.Context(), requestContext("task-1", "hello")))
+		if len(errs) != 0 {
+			t.Fatalf("Execute() errors = %v", errs)
+		}
+		last := events[len(events)-1].(*a2atype.TaskStatusUpdateEvent)
+		if last.Status.State != a2atype.TaskStateCompleted {
+			t.Fatalf("last state = %s", last.Status.State)
+		}
+		got := ""
+		if last.Status.Message != nil {
+			if last.Status.Message.Role != a2atype.MessageRoleAgent || len(last.Status.Message.Parts) != 1 {
+				t.Fatalf("status message = %#v", last.Status.Message)
+			}
+			got = last.Status.Message.Parts[0].Text()
+		}
+		if got != want {
+			t.Errorf("Answer %q: status message text = %q, want %q", answer, got, want)
+		}
+	}
+}
+
 func TestExecutePreservesTextAndToolOrder(t *testing.T) {
 	executor, err := New(fakeRunner{run: func(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
 		steps := []func() error{
