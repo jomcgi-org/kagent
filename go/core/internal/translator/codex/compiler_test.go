@@ -304,6 +304,25 @@ func TestCompileRuntimeTelemetry(t *testing.T) {
 		t.Fatal("content capture is not disabled by default")
 	}
 
+	// The trace relay adds only the relay flag: no collector route and no
+	// native exporter.
+	relaySettings := testRuntimeDefaults()
+	relaySettings.TraceRelay = &configv1.TraceRelayConfig{Enabled: true, Exporter: &configv1.OTLPConfig{Endpoint: "http://collector:4317"}}
+	relayed, err := NewCompiler(krt.TestingDummyContext{}, reader, relaySettings).Compile(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayedConfig, err := codexconfig.Parse(relayed.ConfigJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !relayedConfig.RuntimeTelemetry.Relay || relayedConfig.RuntimeTelemetry.Exporters != nil || relayedConfig.Telemetry != nil {
+		t.Fatalf("relayed runtime telemetry = %#v, native = %#v", relayedConfig.RuntimeTelemetry, relayedConfig.Telemetry)
+	}
+	if strings.Contains(string(relayed.ConfigJSON), "collector") {
+		t.Fatal("the relay exporter endpoint reached the runtime configuration")
+	}
+
 	settings.Telemetry.CaptureContent = true
 	captured, err := NewCompiler(krt.TestingDummyContext{}, reader, settings).Compile(context.Background(), input)
 	if err != nil {

@@ -211,3 +211,27 @@ func TestYAMLConfigReadsOnlyFirstDocument(t *testing.T) {
 	require.NoError(t, config.Decode([]byte("logging: {level: debug}\n---\n["), cfg))
 	require.Equal(t, "debug", cfg.GetLogging().GetLevel())
 }
+
+func TestTraceRelayRequiresAnExporter(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		valid       bool
+	}{
+		{"off", "runtimeDefaults: {traceRelay: {enabled: false}}", true},
+		{"on", "runtimeDefaults: {traceRelay: {enabled: true, exporter: {endpoint: 'http://collector:4317'}, serviceName: kagent-harness}}", true},
+		{"no exporter", "runtimeDefaults: {traceRelay: {enabled: true}}", false},
+		{"empty service name", "runtimeDefaults: {traceRelay: {enabled: true, exporter: {endpoint: 'http://collector:4317'}, serviceName: ''}}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &configv1.ControllerConfig{}
+			require.NoError(t, config.Decode([]byte(tc.input), cfg))
+			config.DefaultController(cfg)
+			setLogins(cfg)
+			if tc.valid {
+				require.NoError(t, config.Validate(cfg))
+			} else {
+				require.Error(t, config.Validate(cfg))
+			}
+		})
+	}
+}

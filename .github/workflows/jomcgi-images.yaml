@@ -34,7 +34,7 @@ jobs:
         go test -v -run . \
           ./harness/codex/... ./core/internal/translator/codex/... \
           ./harness/hermes/... ./harness/runtime/... ./core/internal/translator/hermes/... \
-          ./core/internal/translator ./pkg/tracing/... \
+          ./core/internal/translator ./core/internal/tracerelay ./pkg/tracing/... ./pkg/telemetry/... \
           ./core/internal/substrate/... ./core/pkg/config/...
         go test -v -run 'TestReconciliationWorkerPoolSandboxClass|TestHarnessRuntime' \
           ./core/internal/controller ./core/internal/grpcserver

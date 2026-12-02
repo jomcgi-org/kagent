@@ -225,6 +225,14 @@ config:
     logging:
       level: info
     telemetry: {}
+    # Codex harnesses send their spans to the controller, which keeps
+    # allowlisted attributes, sets service.name, and exports them to
+    # traceRelay.exporter. Runtimes then need no route to a collector.
+    # traceRelay:
+    #   enabled: true
+    #   exporter:
+    #     endpoint: http://otel-collector.observability:4317
+    #   serviceName: kagent-harness
 
 # ==============================================================================
 # CONTROLLER DEPLOYMENT

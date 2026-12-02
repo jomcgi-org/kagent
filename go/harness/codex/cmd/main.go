@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -67,13 +68,19 @@ func run(ctx context.Context, check bool, getenv func(string) string, environmen
 		return err
 	}
 	ctx = logging.IntoContext(ctx, logger)
-	providers, err := telemetry.Init(ctx, telemetry.Options{
+	options := telemetry.Options{
 		Config: cfg.RuntimeTelemetry.ExporterConfig(), Identity: cfg.RuntimeTelemetry.ResourceIdentity(), Defaults: cfg.RuntimeTelemetry.ResourceDefaults(card.Name),
 		// Substrate restores every session from one snapshot taken after Init, so metrics started
 		// here would give all sessions one identity and their totals would overwrite each other.
 		DeferMetrics: true,
-	})
-	if err != nil {
+	}
+	var relayErr error
+	if cfg.RuntimeTelemetry.Relay {
+		// The controller re-exports these spans; the actor never reaches a collector.
+		options.SpanExporter, relayErr = telemetry.RelayExporter(ctx, cfg.ControlPlaneURL)
+	}
+	providers, err := telemetry.Init(ctx, options)
+	if err = errors.Join(relayErr, err); err != nil {
 		logging.FromContext(ctx).ErrorContext(ctx, "failed to initialize harness telemetry", "error", err)
 	}
 	defer func() {

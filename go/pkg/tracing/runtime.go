@@ -178,6 +178,10 @@ type RuntimeTelemetry struct {
 	Model           string `json:"model,omitempty"`
 	CaptureContent  bool   `json:"capture_content,omitempty"`
 	MaxCaptureBytes int    `json:"max_capture_bytes,omitempty"`
+	// Relay sends the runtime's own spans to the controller over its control
+	// plane connection, in place of a trace exporter. The controller filters
+	// and re-exports them, so the runtime needs no route to a collector.
+	Relay bool `json:"relay,omitempty"`
 }
 
 // Validate rejects configurations a compiler could not have produced.

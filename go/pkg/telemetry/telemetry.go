@@ -34,6 +34,7 @@ const FlushTimeout = 3 * time.Second
 // contains compiler-owned attributes that file and environment settings cannot override.
 // MetricReaders are added beside the reader the environment configures.
 // DeferMetrics holds metrics back until StartMetrics.
+// SpanExporter replaces the trace exporter the environment configures.
 type Options struct {
 	Config         Config
 	Identity       []attribute.KeyValue
@@ -41,6 +42,7 @@ type Options struct {
 	SpanProcessors []sdktrace.SpanProcessor
 	MetricReaders  []sdkmetric.Reader
 	DeferMetrics   bool
+	SpanExporter   sdktrace.SpanExporter
 }
 
 // Providers holds the SDK providers Init installed, nil for a disabled signal.
@@ -87,7 +89,7 @@ func Init(ctx context.Context, opts Options) (*Providers, error) {
 		}
 		errs = append(errs, fmt.Errorf("telemetry resource: %w", err))
 	}
-	if exporter, err := autoexport.NewSpanExporter(ctx); err != nil {
+	if exporter, err := spanExporter(ctx, opts.SpanExporter); err != nil {
 		errs = append(errs, fmt.Errorf("traces: %w", err))
 	} else if !autoexport.IsNoneSpanExporter(exporter) {
 		options := []sdktrace.TracerProviderOption{sdktrace.WithResource(res)}
@@ -123,6 +125,13 @@ func Init(ctx context.Context, opts Options) (*Providers, error) {
 		otel.SetLoggerProvider(providers.logger)
 	}
 	return providers, errors.Join(errs...)
+}
+
+func spanExporter(ctx context.Context, exporter sdktrace.SpanExporter) (sdktrace.SpanExporter, error) {
+	if exporter != nil {
+		return exporter, nil
+	}
+	return autoexport.NewSpanExporter(ctx)
 }
 
 func newResource(ctx context.Context, opts Options) (*resource.Resource, error) {

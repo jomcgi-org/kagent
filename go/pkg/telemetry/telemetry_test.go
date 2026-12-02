@@ -135,6 +135,38 @@ func TestInitLeavesDisabledSignalsOff(t *testing.T) {
 	}
 }
 
+// A relay exporter carries spans even when the environment selects no trace
+// exporter, as it does when the runtime has no collector route.
+func TestInitUsesTheSuppliedSpanExporter(t *testing.T) {
+	restoreGlobals(t)
+	setExporters(t, "none", "none", "none")
+	exporter := tracetest.NewInMemoryExporter()
+	providers, err := Init(t.Context(), Options{SpanExporter: exporter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = providers.Shutdown(context.Background()) })
+	if !providers.TracesEnabled() {
+		t.Fatal("the supplied span exporter got no provider")
+	}
+	_, span := otel.Tracer("test").Start(t.Context(), "request")
+	span.End()
+	if err := providers.ForceFlush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if spans := exporter.GetSpans(); len(spans) != 1 {
+		t.Fatalf("exported %d spans, want 1", len(spans))
+	}
+}
+
+func TestRelayExporterRequiresAControlPlaneOrigin(t *testing.T) {
+	for _, value := range []string{"", "dns:///controller:8083", "http://controller:8083/path", "ftp://controller"} {
+		if exporter, err := RelayExporter(t.Context(), value); err == nil || exporter != nil {
+			t.Fatalf("RelayExporter(%q) = %v, %v; want an error", value, exporter, err)
+		}
+	}
+}
+
 func TestInitRejectsInvalidExporter(t *testing.T) {
 	restoreGlobals(t)
 	providers, err := Init(t.Context(), Options{Config: Config{Traces: &OTLPConfig{Endpoint: "file:///invalid", Protocol: "grpc"}}})

@@ -18,6 +18,7 @@ import (
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
@@ -77,6 +78,9 @@ type Config struct {
 	A2AHandler             a2asrv.RequestHandler
 	SandboxTemplateService *kubecrud.Service[*v1alpha3.SandboxTemplate, *v1alpha3.SandboxTemplateList]
 	EgressPolicyService    *kubecrud.Service[*v1alpha3.EgressPolicy, *v1alpha3.EgressPolicyList]
+	// TraceRelay accepts runtime spans for re-export. Nil leaves the OTLP
+	// TraceService unregistered.
+	TraceRelay collectortracev1.TraceServiceServer
 	// RegisterServices registers services core does not own. Called during New,
 	// because gRPC requires every service to be registered before Serve.
 	RegisterServices func(grpc.ServiceRegistrar)
@@ -164,6 +168,9 @@ func New(config Config) (*Server, error) {
 	a2apb.RegisterA2AServiceServer(grpcServer, &pushListGRPCHandler{
 		A2AServiceServer: a2agrpc.NewHandler(config.A2AHandler), handler: config.A2AHandler,
 	})
+	if config.TraceRelay != nil {
+		collectortracev1.RegisterTraceServiceServer(grpcServer, config.TraceRelay)
+	}
 	// After core's own, so reflection sees them and a consumer registering a
 	// duplicate service name panics here rather than silently taking over.
 	if config.RegisterServices != nil {
