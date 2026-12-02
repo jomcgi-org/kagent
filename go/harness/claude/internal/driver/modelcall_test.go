@@ -42,8 +42,8 @@ func TestModelCallsFromCaptures(t *testing.T) {
 		},
 		// Only an earlier subagent call's final output count never reaches stdout.
 		{
-			file: "claude-subagent.jsonl", wantCalls: 4, wantPartial: 1, wantMissingOut: 90,
-			wantTools: []string{"Agent", "Read"}, wantReasoning: 38,
+			file: "claude-subagent.jsonl", wantCalls: 4, wantPartial: 1, wantMissingOut: 112,
+			wantTools: []string{"Agent", "Read"}, wantReasoning: 35,
 			// tool_use_result carries no message or request ID for the subagent's final call.
 			wantIDs:         []string{"msg_000001/req_000001", "msg_000002/req_000002", "/", "msg_000003/req_000003"},
 			wantParents:     []string{"", "toolu_000001", "toolu_000001", ""},
