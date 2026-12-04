@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/proto"
@@ -661,17 +662,28 @@ func readCheckpointEvents(ctx context.Context, db dbExecutor, checkpointID uuid.
 // and snapshot boundary. Callers provide the destination history and
 // transaction after validating the replay.
 func insertReplayedTask(ctx context.Context, db dbExecutor, task sessionTaskRow) error {
-	return execSQL(ctx, db, `
+	var stored a2apb.Task
+	if err := proto.Unmarshal(task.Data, &stored); err != nil {
+		return fmt.Errorf("decode replayed task: %w", err)
+	}
+	data, err := marshalWithoutArtifacts(&stored)
+	if err != nil {
+		return err
+	}
+	if err := execSQL(ctx, db, `
 		INSERT INTO session_task (
 		    history_id, id, state, status_timestamp, data, created_at,
 		    snapshot_atespace, snapshot_uri,
 		    snapshot_fidelity, history_sequence, position
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`,
-		task.HistoryID, task.ID, task.State, task.StatusTimestamp, task.Data, task.CreatedAt,
+		task.HistoryID, task.ID, task.State, task.StatusTimestamp, data, task.CreatedAt,
 		task.SnapshotAtespace, task.SnapshotURI,
 		task.SnapshotFidelity, task.HistorySequence, task.Position,
-	)
+	); err != nil {
+		return err
+	}
+	return saveTaskArtifacts(ctx, db, task.HistoryID, task.ID, stored.Artifacts)
 }
 
 // readCheckpoint reads an owned checkpoint, optionally restricted to one lifecycle state.

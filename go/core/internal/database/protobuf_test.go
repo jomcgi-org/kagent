@@ -161,9 +161,7 @@ func TestProtobufPersistenceLifecycle(t *testing.T) {
 		Parts: []*a2apb.Part{{Content: &a2apb.Part_Text{Text: "question"}}}}
 	addUnknown(futureTask.Status.Message)
 	addUnknown(futureTask.Status.Message.Parts[0])
-	futureData, err := proto.Marshal(futureTask)
-	require.NoError(t, err)
-	_, err = saveTaskProjection(ctx, q, taskRow.HistoryID, taskRow.ID, taskRow.State, taskRow.StatusTimestamp, futureData)
+	_, err = saveTaskProjection(ctx, q, taskRow.HistoryID, taskRow.ID, taskRow.State, taskRow.StatusTimestamp, futureTask)
 	require.NoError(t, err)
 	futureEvent, err := proto.Marshal(&a2apb.StreamResponse{Payload: &a2apb.StreamResponse_Task{Task: futureTask}})
 	require.NoError(t, err)

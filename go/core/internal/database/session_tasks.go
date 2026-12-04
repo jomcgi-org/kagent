@@ -285,6 +285,9 @@ func (c *Client) GetVersionedSessionTask(ctx context.Context, sessionID, taskID 
 		if err != nil {
 			return notFoundOr(err)
 		}
+		if row.Data, err = taskDataWithArtifacts(ctx, tx, row.HistoryID, taskID, row.Data); err != nil {
+			return err
+		}
 		task, err = unmarshalSessionTask(row.Data)
 		if err != nil {
 			return err
@@ -357,6 +360,9 @@ func storeSessionTaskEvent(ctx context.Context, tx pgx.Tx, session sessionRow, t
 		SELECT history_id, id, state, status_timestamp, data, created_at, snapshot_atespace, snapshot_uri, snapshot_fidelity, history_sequence, position FROM
 		    session_task WHERE history_id = $1 AND id = $2 FOR UPDATE
 	`, pgx.RowToStructByName[sessionTaskRow], historyID, string(task.ID)); err == nil {
+		if row.Data, err = taskDataWithArtifacts(ctx, tx, historyID, row.ID, row.Data); err != nil {
+			return err
+		}
 		taskRow = row
 		stored = &a2apb.Task{}
 		if err := proto.Unmarshal(row.Data, stored); err != nil {
@@ -388,12 +394,8 @@ func storeSessionTaskEvent(ctx context.Context, tx pgx.Tx, session sessionRow, t
 	if err != nil {
 		return err
 	}
-	data, err := proto.Marshal(stored)
-	if err != nil {
-		return err
-	}
 	if !deferPublication {
-		taskRow, err = saveTaskProjection(ctx, tx, historyID, string(task.ID), string(task.Status.State), task.Status.Timestamp, data)
+		taskRow, err = saveTaskProjection(ctx, tx, historyID, string(task.ID), string(task.Status.State), task.Status.Timestamp, stored)
 		if err != nil {
 			if isActiveTaskConflict(err) {
 				return fmt.Errorf("session %s already has an active task: %w", session.ID, ErrConflict)
@@ -480,6 +482,9 @@ func (c *Client) getPublicTask(ctx context.Context, sessionID, taskID string, hi
 		if row.Pending {
 			return ErrConflict
 		}
+		if row.Data, err = taskDataWithArtifacts(ctx, tx, row.HistoryID, taskID, row.Data); err != nil {
+			return err
+		}
 		task, err = unmarshalSessionTask(row.Data)
 		if err != nil {
 			return err
@@ -514,26 +519,35 @@ func (c *Client) ListSessionTasks(ctx context.Context, sessionID, afterID string
 	if err != nil {
 		return nil, 0, fmt.Errorf("count Session tasks: %w", err)
 	}
-	rows, err := queryMany(ctx, c.db, `
-		SELECT t.history_id, t.id, t.state, t.status_timestamp, t.data, t.created_at,
-		    t.snapshot_atespace, t.snapshot_uri, t.snapshot_fidelity,
-		    t.history_sequence, t.position FROM session_task t
-		WHERE t.history_id = $1
-		  AND ($2::text = '' OR t.position > (
-		      SELECT cursor.position FROM session_task cursor
-		      WHERE cursor.history_id = $1 AND cursor.id = $2
-		  ))
-		  AND ($3::text = '' OR t.state = $3)
-		  AND ($4::timestamptz IS NULL
-		       OR t.status_timestamp > $4)
-		ORDER BY t.position
-		LIMIT $5
-	`,
-		pgx.RowToStructByName[sessionTaskRow], session.HistoryID, afterID, string(state), statusTimestampAfter,
-		int32(limit),
-	)
+	var rows []sessionTaskRow
+	// Artifacts are read in the same snapshot as their tasks.
+	err = pgx.BeginTxFunc(ctx, c.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		rows, err = queryMany(ctx, tx, `
+			SELECT t.history_id, t.id, t.state, t.status_timestamp, t.data, t.created_at,
+			    t.snapshot_atespace, t.snapshot_uri, t.snapshot_fidelity,
+			    t.history_sequence, t.position FROM session_task t
+			WHERE t.history_id = $1
+			  AND ($2::text = '' OR t.position > (
+			      SELECT cursor.position FROM session_task cursor
+			      WHERE cursor.history_id = $1 AND cursor.id = $2
+			  ))
+			  AND ($3::text = '' OR t.state = $3)
+			  AND ($4::timestamptz IS NULL
+			       OR t.status_timestamp > $4)
+			ORDER BY t.position
+			LIMIT $5
+		`,
+			pgx.RowToStructByName[sessionTaskRow], session.HistoryID, afterID, string(state), statusTimestampAfter,
+			int32(limit),
+		)
+		if err != nil {
+			return fmt.Errorf("list Session tasks: %w", err)
+		}
+		return attachTaskArtifacts(ctx, tx, rows)
+	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("list Session tasks: %w", err)
+		return nil, 0, err
 	}
 	tasks := make([]*a2a.Task, 0, len(rows))
 	for _, row := range rows {
@@ -773,26 +787,16 @@ func insertTaskEvent(ctx context.Context, db dbExecutor, event taskEventWrite) (
 // readSessionTask reads a task's stored projection without decoding or attaching
 // history. Missing tasks return pgx.ErrNoRows; callers authorize access.
 func readSessionTask(ctx context.Context, db dbExecutor, historyID uuid.UUID, taskID string) (sessionTaskRow, error) {
-	return queryOne(ctx, db, `
+	row, err := queryOne(ctx, db, `
 		SELECT history_id, id, state, status_timestamp, data, created_at, snapshot_atespace, snapshot_uri, snapshot_fidelity, history_sequence, position FROM
 		    session_task
 		WHERE history_id = $1 AND id = $2
 	`, pgx.RowToStructByName[sessionTaskRow], historyID, taskID)
-}
-
-// saveTaskProjection inserts or replaces current task state while preserving existing
-// creation and snapshot metadata. Callers validate the transition and persist its
-// events in the same transaction.
-func saveTaskProjection(ctx context.Context, db dbExecutor, historyID uuid.UUID, taskID, state string, statusTimestamp *time.Time, data []byte) (sessionTaskRow, error) {
-	return queryOne(ctx, db, `
-		INSERT INTO session_task (history_id, id, state, status_timestamp, data)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (history_id, id) DO UPDATE SET
-		    state = EXCLUDED.state,
-		    status_timestamp = EXCLUDED.status_timestamp,
-		    data = EXCLUDED.data
-		RETURNING history_id, id, state, status_timestamp, data, created_at, snapshot_atespace, snapshot_uri, snapshot_fidelity, history_sequence, position
-	`, pgx.RowToStructByName[sessionTaskRow], historyID, taskID, state, statusTimestamp, data)
+	if err != nil {
+		return row, err
+	}
+	row.Data, err = taskDataWithArtifacts(ctx, db, historyID, taskID, row.Data)
+	return row, err
 }
 
 // readTaskMessages returns the latest historyLength archived messages per requested task

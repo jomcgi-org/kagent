@@ -92,11 +92,7 @@ func settleSessionTask(ctx context.Context, tx pgx.Tx, session sessionRow, taskI
 	if err != nil {
 		return err
 	}
-	data, err := proto.Marshal(wire)
-	if err != nil {
-		return err
-	}
-	if _, err := saveTaskProjection(ctx, tx, session.HistoryID, taskID, string(task.Status.State), task.Status.Timestamp, data); err != nil {
+	if _, err := saveTaskProjection(ctx, tx, session.HistoryID, taskID, string(task.Status.State), task.Status.Timestamp, wire); err != nil {
 		return err
 	}
 	if err := execSQL(ctx, tx, `
