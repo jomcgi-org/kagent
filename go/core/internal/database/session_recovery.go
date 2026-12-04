@@ -162,7 +162,11 @@ func settleCrashedSessionTasks(ctx context.Context, tx pgx.Tx, session sessionRo
 		if interrupted.Version == nil {
 			return fmt.Errorf("interrupted Session task %s has no events", interrupted.ID)
 		}
-		task, err := unmarshalSessionTask(interrupted.Data)
+		data, err := taskDataWithArtifacts(ctx, tx, session.HistoryID, interrupted.ID, interrupted.Data)
+		if err != nil {
+			return err
+		}
+		task, err := unmarshalSessionTask(data)
 		if err != nil {
 			return err
 		}

@@ -40,6 +40,13 @@ jobs:
           ./core/internal/substrate/... ./core/pkg/config/...
         go test -v -run 'TestReconciliationWorkerPoolSandboxClass|TestHarnessRuntime' \
           ./core/internal/controller ./core/internal/grpcserver
+    # Testcontainers starts pgvector Postgres. Only the task-storage tests run:
+    # other database tests in this package fail on the fork base.
+    - name: Test Session task storage against Postgres
+      working-directory: go
+      run: |
+        go test -v -run 'TestTaskArtifact|TestInlineTaskArtifacts|TestTaskViewsRebuildFromEvents|TestRuntimeTaskSave|TestConcurrentRuntimeTaskSaves|TestRuntimeFork|TestForkSession|TestForkTask|TestRuntimeCompletion|TestSessionReply' \
+          ./core/internal/database
     # Hermes Agent v0.23.4, the digest jomcgi-org/homelab pins as hermes_agent.
     - name: Test that Hermes resolves the config the runner writes
       working-directory: go

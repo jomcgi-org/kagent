@@ -54,6 +54,9 @@ func (c *Client) ListAgentTasks(ctx context.Context, sessionIDs []string, afterI
 	if err != nil {
 		return nil, 0, fmt.Errorf("list Agent tasks: %w", err)
 	}
+	if err := attachTaskArtifacts(ctx, c.db, rows); err != nil {
+		return nil, 0, err
+	}
 	tasks := make([]*a2a.Task, 0, len(rows))
 	for _, row := range rows {
 		task, err := unmarshalSessionTask(row.Data)
