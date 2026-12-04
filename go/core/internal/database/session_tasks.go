@@ -519,28 +519,34 @@ func (c *Client) ListSessionTasks(ctx context.Context, sessionID, afterID string
 	if err != nil {
 		return nil, 0, fmt.Errorf("count Session tasks: %w", err)
 	}
-	rows, err := queryMany(ctx, c.db, `
-		SELECT t.history_id, t.id, t.state, t.status_timestamp, t.data, t.created_at,
-		    t.snapshot_atespace, t.snapshot_uri, t.snapshot_fidelity,
-		    t.history_sequence, t.position FROM session_task t
-		WHERE t.history_id = $1
-		  AND ($2::text = '' OR t.position > (
-		      SELECT cursor.position FROM session_task cursor
-		      WHERE cursor.history_id = $1 AND cursor.id = $2
-		  ))
-		  AND ($3::text = '' OR t.state = $3)
-		  AND ($4::timestamptz IS NULL
-		       OR t.status_timestamp > $4)
-		ORDER BY t.position
-		LIMIT $5
-	`,
-		pgx.RowToStructByName[sessionTaskRow], session.HistoryID, afterID, string(state), statusTimestampAfter,
-		int32(limit),
-	)
+	var rows []sessionTaskRow
+	// Artifacts are read in the same snapshot as their tasks.
+	err = pgx.BeginTxFunc(ctx, c.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		rows, err = queryMany(ctx, tx, `
+			SELECT t.history_id, t.id, t.state, t.status_timestamp, t.data, t.created_at,
+			    t.snapshot_atespace, t.snapshot_uri, t.snapshot_fidelity,
+			    t.history_sequence, t.position FROM session_task t
+			WHERE t.history_id = $1
+			  AND ($2::text = '' OR t.position > (
+			      SELECT cursor.position FROM session_task cursor
+			      WHERE cursor.history_id = $1 AND cursor.id = $2
+			  ))
+			  AND ($3::text = '' OR t.state = $3)
+			  AND ($4::timestamptz IS NULL
+			       OR t.status_timestamp > $4)
+			ORDER BY t.position
+			LIMIT $5
+		`,
+			pgx.RowToStructByName[sessionTaskRow], session.HistoryID, afterID, string(state), statusTimestampAfter,
+			int32(limit),
+		)
+		if err != nil {
+			return fmt.Errorf("list Session tasks: %w", err)
+		}
+		return attachTaskArtifacts(ctx, tx, rows)
+	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("list Session tasks: %w", err)
-	}
-	if err := attachTaskArtifacts(ctx, c.db, rows); err != nil {
 		return nil, 0, err
 	}
 	tasks := make([]*a2a.Task, 0, len(rows))

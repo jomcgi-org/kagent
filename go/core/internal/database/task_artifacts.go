@@ -142,8 +142,9 @@ func loadTaskArtifacts(ctx context.Context, db dbExecutor, keys []taskKey) (map[
 }
 
 // withArtifacts returns task data with its artifact list replaced by stored
-// artifacts. Without stored artifacts it returns data unchanged, which keeps
-// projections written before artifact rows readable.
+// artifacts. Inline artifacts win: this code never writes them, so they come
+// from an older controller that wrote after the rows, during a rolling update
+// or a rollback. Its next write here moves them to rows.
 func withArtifacts(data []byte, artifacts [][]byte) ([]byte, error) {
 	if len(artifacts) == 0 {
 		return data, nil
@@ -151,6 +152,9 @@ func withArtifacts(data []byte, artifacts [][]byte) ([]byte, error) {
 	var task a2apb.Task
 	if err := proto.Unmarshal(data, &task); err != nil {
 		return nil, fmt.Errorf("decode stored task: %w", err)
+	}
+	if len(task.Artifacts) > 0 {
+		return data, nil
 	}
 	task.Artifacts = make([]*a2apb.Artifact, len(artifacts))
 	for i, raw := range artifacts {

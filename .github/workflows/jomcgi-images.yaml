@@ -45,7 +45,7 @@ jobs:
     - name: Test Session task storage against Postgres
       working-directory: go
       run: |
-        go test -v -run 'TestTaskArtifact|TestInlineTaskArtifacts|TestTaskViewsRebuildFromEvents|TestRuntimeTaskSave|TestConcurrentRuntimeTaskSaves|TestRuntimeFork|TestForkSession|TestForkTask|TestRuntimeCompletion|TestSessionReply' \
+        go test -v -run 'TestTaskArtifact|TestInlineTaskArtifacts|TestInlineArtifactsWin|TestTaskViewsRebuildFromEvents|TestRuntimeTaskSave|TestConcurrentRuntimeTaskSaves|TestRuntimeFork|TestForkSession|TestForkTask|TestRuntimeCompletion|TestSessionReply' \
           ./core/internal/database
     # Hermes Agent v0.23.4, the digest jomcgi-org/homelab pins as hermes_agent.
     - name: Test that Hermes resolves the config the runner writes

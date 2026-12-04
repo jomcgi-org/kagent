@@ -7,6 +7,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
+	"github.com/a2aproject/a2a-go/v2/a2apb/v1/pbconv"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -142,6 +143,46 @@ func TestInlineTaskArtifactsStayReadable(t *testing.T) {
 	require.NoError(t, saveRuntimeTask(t, client, sessionID, task, next, nil))
 	require.Empty(t, storedTaskData(t, db, historyID).Artifacts)
 	require.Len(t, artifactRowVersions(t, db, historyID), 1)
+	got, err = client.GetSessionTask(ctx, sessionID, "task", nil)
+	require.NoError(t, err)
+	require.Equal(t, task.Artifacts, got.Artifacts)
+}
+
+// An older controller writes artifacts inline after this one wrote rows, during
+// a rolling update or a rollback. Its newer list wins over the stale rows.
+func TestInlineArtifactsWinOverStaleRows(t *testing.T) {
+	client, db, sessionID, historyID, task := artifactTaskFixture(t)
+	ctx := t.Context()
+	event := &a2a.TaskArtifactUpdateEvent{TaskID: task.ID, ContextID: task.ContextID,
+		Artifact: &a2a.Artifact{ID: "first", Parts: a2a.ContentParts{a2a.NewTextPart("one")}}}
+	task, err := a2aevent.ApplyUpdate(task, event)
+	require.NoError(t, err)
+	require.NoError(t, saveRuntimeTask(t, client, sessionID, task, event, nil))
+
+	// The older controller appends a second artifact inline; the row stays.
+	second := &a2a.TaskArtifactUpdateEvent{TaskID: task.ID, ContextID: task.ContextID,
+		Artifact: &a2a.Artifact{ID: "second", Parts: a2a.ContentParts{a2a.NewTextPart("two")}}}
+	task, err = a2aevent.ApplyUpdate(task, second)
+	require.NoError(t, err)
+	wire, err := pbconv.ToProtoTask(task)
+	require.NoError(t, err)
+	wire.History = nil
+	inline, err := proto.Marshal(wire)
+	require.NoError(t, err)
+	require.NoError(t, execSQL(ctx, db, `UPDATE session_task SET data = $2 WHERE history_id = $1 AND id = 'task'`, historyID, inline))
+	require.Len(t, artifactRowVersions(t, db, historyID), 1)
+
+	got, err := client.GetSessionTask(ctx, sessionID, "task", nil)
+	require.NoError(t, err)
+	require.Equal(t, task.Artifacts, got.Artifacts)
+
+	// The next write here moves the inline list to rows.
+	status := &a2a.TaskStatusUpdateEvent{TaskID: task.ID, ContextID: task.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+	task, err = a2aevent.ApplyUpdate(task, status)
+	require.NoError(t, err)
+	require.NoError(t, saveRuntimeTask(t, client, sessionID, task, status, nil))
+	require.Empty(t, storedTaskData(t, db, historyID).Artifacts)
+	require.Len(t, artifactRowVersions(t, db, historyID), 2)
 	got, err = client.GetSessionTask(ctx, sessionID, "task", nil)
 	require.NoError(t, err)
 	require.Equal(t, task.Artifacts, got.Artifacts)
