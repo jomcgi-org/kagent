@@ -376,6 +376,91 @@ func TestExplicitRevertRetiresIdleSuspensionOfCrashedActor(t *testing.T) {
 	require.ErrorIs(t, err, database.ErrNotFound)
 }
 
+// heldIdleSuspension completes the fixture's turn and claims its idle
+// suspension, then sets the Actor to the given state. The worker never
+// finishes the claim, as when its SuspendActor call outcome was unknown.
+func heldIdleSuspension(t *testing.T, state ateapipb.ActorState) (*lifecycleTestStore, *recoveryTestActors, *apiv1.Session, *database.SessionQuiescence) {
+	t.Helper()
+	store, base, session, task, version := crashedTurnFixture(t)
+	task.Status.State = a2a.TaskStateCompleted
+	hash := sha256.Sum256([]byte("completed"))
+	version, err := store.UpdateSessionTask(t.Context(), session.Id, version, hash[:], task, task, "")
+	require.NoError(t, err)
+	require.NoError(t, store.SettleSessionTask(t.Context(), session.Id, string(task.ID), version))
+	work, err := store.ClaimSessionQuiescence(t.Context())
+	require.NoError(t, err)
+	name := substrate.ActorName(session.Id)
+	_, err = base.SuspendActor(t.Context(), "team-a", name)
+	require.NoError(t, err)
+	base.mu.Lock()
+	base.actors[actorKey("team-a", name)].Status.State = state
+	if state == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+		base.actors[actorKey("team-a", name)].Status.WorkerAssignment = &ateapipb.WorkerAssignment{}
+	}
+	base.mu.Unlock()
+	actors := &recoveryTestActors{lifecycleTestActors: base, revert: func(context.Context, string, string) (*ateapipb.Actor, error) {
+		t.Error("RevertActor called for an Actor that did not crash")
+		return nil, status.Error(codes.FailedPrecondition, "actor is not crashed")
+	}}
+	return store, actors, session, work
+}
+
+func requireHeldClaims(t *testing.T, store *lifecycleTestStore, sessionID string, want ...uuid.UUID) {
+	t.Helper()
+	held, err := store.ListHeldSessionQuiescence(t.Context(), sessionID)
+	require.NoError(t, err)
+	got := make([]uuid.UUID, 0, len(held))
+	for _, claim := range held {
+		got = append(got, claim.ExecutorID)
+	}
+	require.ElementsMatch(t, want, got)
+}
+
+// The suspend took effect in Substrate, but the worker kept its claim. Crash
+// recovery cannot apply, so Revert finishes the claim with the Actor's snapshot.
+func TestExplicitRevertFinishesHeldIdleSuspensionOfSuspendedActor(t *testing.T) {
+	store, actors, session, work := heldIdleSuspension(t, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+	requireHeldClaims(t, store, session.Id, work.ExecutorID)
+	recovered, err := NewActorWorkflow(store, actors, make(chan struct{}, 1), time.Minute).Revert(t.Context(), session)
+	require.NoError(t, err)
+	require.Equal(t, apiv1.RuntimeState_RUNTIME_STATE_READY, recovered.State)
+	require.Equal(t, apiv1.RuntimeOperation_RUNTIME_OPERATION_NONE, recovered.Operation)
+	requireHeldClaims(t, store, session.Id)
+	actor, err := actors.GetActor(t.Context(), "team-a", substrate.ActorName(session.Id))
+	require.NoError(t, err)
+	require.Equal(t, ateapipb.ActorState_ACTOR_STATE_SUSPENDED, actor.Status.State)
+	require.NoError(t, store.FinishSessionQuiescence(t.Context(), work, &database.SessionTaskSnapshot{
+		Atespace: "team-a", URI: "s3://snapshots/late", Fidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES.String(),
+	}), "a late finish by the worker is a no-op")
+	_, err = store.ClaimSessionQuiescence(t.Context())
+	require.ErrorIs(t, err, database.ErrNotFound)
+	_, snapshot, err := store.ReserveSessionCheckpoint(t.Context(), &apiv1.Checkpoint{
+		Id: uuid.NewString(), SessionId: session.Id, HeadTaskId: work.TaskID,
+	}, session.Creator, uuid.NewString())
+	require.NoError(t, err)
+	require.Equal(t, "s3://snapshots/snapshot-1", snapshot.URI, "the claim records the Actor's snapshot, not the late one")
+}
+
+// A RUNNING Actor may still be suspending, or its suspend never reached
+// Substrate. Revert cannot confirm the outcome, so the claim stays.
+func TestExplicitRevertKeepsHeldIdleSuspensionOfRunningActor(t *testing.T) {
+	store, actors, session, work := heldIdleSuspension(t, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+	returned, err := NewActorWorkflow(store, actors, make(chan struct{}, 1), time.Minute).Revert(t.Context(), session)
+	require.NoError(t, err)
+	require.Same(t, session, returned)
+	requireHeldClaims(t, store, session.Id, work.ExecutorID)
+}
+
+func TestExplicitRevertKeepsHeldIdleSuspensionWithoutDurableSnapshot(t *testing.T) {
+	store, actors, session, work := heldIdleSuspension(t, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+	actors.mu.Lock()
+	actors.actors[actorKey("team-a", substrate.ActorName(session.Id))].Status.Snapshots[0].DurableSnapshot.State = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+	actors.mu.Unlock()
+	_, err := NewActorWorkflow(store, actors, make(chan struct{}, 1), time.Minute).Revert(t.Context(), session)
+	require.ErrorIs(t, err, database.ErrConflict, "a retry converges once the upload completes")
+	requireHeldClaims(t, store, session.Id, work.ExecutorID)
+}
+
 // Revert A observes the crash, then pauses while Revert B restores the same Actor
 // and ingress wakes it for a new turn. A then sees the same Actor UID and a READY
 // Session, so only the lifecycle generation shows that its observation is stale.

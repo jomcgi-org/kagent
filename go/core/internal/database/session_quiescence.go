@@ -130,6 +130,44 @@ func (c *Client) ClaimSessionQuiescence(ctx context.Context) (*SessionQuiescence
 	return result, err
 }
 
+// ListHeldSessionQuiescence returns the session's issued idle suspension
+// claims, oldest first, or none. It takes no lock: FinishSessionQuiescence
+// checks each claim again under the session lock, bound to its executor ID.
+// A worker whose suspension outcome is unknown keeps its claim, so only the
+// caller that confirms the outcome in Substrate may finish one.
+func (c *Client) ListHeldSessionQuiescence(ctx context.Context, sessionID string) ([]*SessionQuiescence, error) {
+	session, err := readSession(ctx, c.db, sessionID)
+	if err != nil {
+		return nil, notFoundOr(err)
+	}
+	value, err := toSession(session)
+	if err != nil {
+		return nil, err
+	}
+	type heldClaim struct {
+		TaskID     string
+		Sequence   int64
+		ExecutorID uuid.UUID
+		State      string
+	}
+	rows, err := queryMany(ctx, c.db, `
+		SELECT e.task_id, e.sequence, e.quiescence_executor_id AS executor_id, t.state
+		FROM session_task_event e JOIN session_task t ON t.history_id = e.history_id AND t.id = e.task_id
+		WHERE e.history_id = $1 AND e.published AND e.quiescence_pending
+		  AND e.quiescence_executor_id IS NOT NULL
+		ORDER BY e.sequence
+	`, pgx.RowToStructByName[heldClaim], session.HistoryID)
+	if err != nil {
+		return nil, fmt.Errorf("read Session %s held quiescence: %w", sessionID, err)
+	}
+	claims := make([]*SessionQuiescence, 0, len(rows))
+	for _, row := range rows {
+		claims = append(claims, &SessionQuiescence{Session: value, TaskID: row.TaskID,
+			State: a2a.TaskState(row.State), Version: row.Sequence, ExecutorID: row.ExecutorID})
+	}
+	return claims, nil
+}
+
 // FinishSessionQuiescence records a claimed suspension outcome and releases
 // the session for new execution. Every settled task requires the matching snapshot.
 // Retries are harmless, and a stale claim cannot release another operation.
