@@ -308,3 +308,185 @@ func TestParseRejectsMalformedDeferredResult(t *testing.T) {
 		}
 	}
 }
+
+func TestParseJSONLBackgroundTaskFollowUpTurn(t *testing.T) {
+	const sid = "11111111-1111-4111-8111-111111111111"
+	input := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"m","usage":{"input_tokens":4}}}}`,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"tool-bg","name":"Bash","input":{"command":"sleep 1","run_in_background":true}}]}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}],"session_id":"` + sid + `"}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-bg","content":"started","is_error":false}]}}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"m","usage":{"input_tokens":6}}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Started."}}}`,
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Started."}]}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}}`,
+		`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":0,"modelUsage":{"m":{"inputTokens":110,"outputTokens":35}}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","session_id":"` + sid + `"}`,
+		`{"type":"system","subtype":"background_tasks_changed","tasks":[],"session_id":"` + sid + `"}`,
+		`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_3","model":"m","usage":{"input_tokens":8}}}}`,
+		`{"type":"assistant","message":{"id":"msg_3","content":[{"type":"tool_use","id":"tool-read","name":"Read","input":{"file_path":"/tmp/out"}}]}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-read","content":"done","is_error":false}]}}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_4","model":"m","usage":{"input_tokens":12}}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Finished."}}}`,
+		`{"type":"assistant","message":{"id":"msg_4","content":[{"type":"text","text":"Finished."}]}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}}`,
+		`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":1,"origin":{"kind":"task-notification"},"modelUsage":{"m":{"inputTokens":130,"outputTokens":50}}}`,
+	}, "\n") + "\n"
+
+	var (
+		sessions   int
+		text       strings.Builder
+		tools      []string
+		usageOnly  []Event
+		terminal   []Event
+		modelCalls int
+	)
+	if err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(event Event) error {
+		switch event.Kind {
+		case EventSessionStarted:
+			sessions++
+		case EventTextDelta:
+			text.WriteString(event.Text)
+		case EventToolActivity:
+			if event.ToolPhase == "started" {
+				tools = append(tools, event.ToolName)
+			}
+		case EventModelCall:
+			if event.ModelCall.UsageOnly {
+				usageOnly = append(usageOnly, event)
+			} else {
+				modelCalls++
+			}
+		case EventCompleted, EventFailed, EventDeferred:
+			terminal = append(terminal, event)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("parseJSONL() error = %v", err)
+	}
+	if sessions != 1 {
+		t.Errorf("EventSessionStarted count = %d, want 1", sessions)
+	}
+	if got := strings.Join(tools, ","); got != "Bash,Read" {
+		t.Errorf("tools = %q, want Bash,Read", got)
+	}
+	if text.String() != "Started.Finished." {
+		t.Errorf("text = %q, want Started.Finished. (tool call resets text run)", text.String())
+	}
+	if modelCalls != 4 {
+		t.Errorf("modelCalls = %d, want 4", modelCalls)
+	}
+	// Cumulative modelUsage (130 in, 50 out) minus 4 streamed calls (30 in, 30 out) = 100 in, 20 out, emitted once.
+	if len(usageOnly) != 1 || usageOnly[0].ModelCall.InputTokens != 100 || usageOnly[0].ModelCall.OutputTokens != 20 {
+		t.Errorf("usageOnly = %#v, want single UsageOnly(100 in, 20 out)", usageOnly)
+	}
+	if len(terminal) != 1 || terminal[0].Kind != EventCompleted || terminal[0].SessionID != sid {
+		t.Fatalf("terminal = %#v, want single EventCompleted(%s)", terminal, sid)
+	}
+}
+
+func TestParseJSONLBackgroundTaskFollowUpWithoutToolsSeparatesText(t *testing.T) {
+	const sid = "11111111-1111-4111-8111-111111111111"
+	input := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"m"}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Started."}}}`,
+		`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Started."}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":0}`,
+		`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"m"}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}}`,
+		`{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Done."}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":1,"origin":{"kind":"task-notification"}}`,
+	}, "\n") + "\n"
+
+	var text strings.Builder
+	if err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(event Event) error {
+		if event.Kind == EventTextDelta {
+			text.WriteString(event.Text)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("parseJSONL() error = %v", err)
+	}
+	if text.String() != "Started.\n\nDone." {
+		t.Fatalf("text = %q, want %q", text.String(), "Started.\n\nDone.")
+	}
+}
+
+func TestParseJSONLBackgroundTaskFollowUpEdgeCases(t *testing.T) {
+	const sid = "11111111-1111-4111-8111-111111111111"
+	t.Run("follow-up failure becomes terminal", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":0}`,
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"rate limited","session_id":"` + sid + `","result_index":1,"origin":{"kind":"task-notification"}}`,
+		}, "\n") + "\n"
+		var last Event
+		if err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(event Event) error {
+			last = event
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if last.Kind != EventFailed || last.SafeMessage != "rate limited" || !strings.Contains(last.Detail, "terminal_reason=api_error") {
+			t.Fatalf("last = %#v, want EventFailed with rate limited", last)
+		}
+	})
+
+	t.Run("truncated follow-up turn fails", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":0}`,
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+		}, "\n") + "\n"
+		err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(Event) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "without a terminal") {
+			t.Fatalf("parseJSONL() error = %v, want missing terminal error", err)
+		}
+	})
+
+	t.Run("deferred tool in follow-up turn", func(t *testing.T) {
+		input := strings.Join([]string{
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","is_error":false,"session_id":"` + sid + `","result_index":0}`,
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","session_id":"` + sid + `","stop_reason":"tool_deferred","deferred_tool_use":{"id":"call-2","name":"mcp__protected__write","input":{"k":"v"}},"origin":{"kind":"task-notification"}}`,
+		}, "\n") + "\n"
+		var last Event
+		if err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(event Event) error {
+			last = event
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if last.Kind != EventDeferred || last.Deferred == nil || last.Deferred.ID != "call-2" {
+			t.Fatalf("last = %#v, want EventDeferred(call-2)", last)
+		}
+	})
+
+	t.Run("events after deferred result are rejected", func(t *testing.T) {
+		for _, extra := range []string{
+			`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+			`{"type":"result","subtype":"success","session_id":"` + sid + `","stop_reason":"tool_deferred","deferred_tool_use":{"id":"call-2","name":"write"}}`,
+		} {
+			input := strings.Join([]string{
+				`{"type":"system","subtype":"init","session_id":"` + sid + `"}`,
+				`{"type":"result","subtype":"success","session_id":"` + sid + `","stop_reason":"tool_deferred","deferred_tool_use":{"id":"call-1","name":"write"}}`,
+				extra,
+			}, "\n") + "\n"
+			if err := parseJSONL(t.Context(), strings.NewReader(input), 4096, map[string]modelUsage{}, nil, func(Event) error { return nil }); err == nil {
+				t.Fatalf("accepted line after deferred result: %s", extra)
+			}
+		}
+	})
+}
