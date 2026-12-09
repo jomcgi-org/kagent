@@ -28,7 +28,11 @@ type parser struct {
 	tools                 map[string]string
 	emittedToolCalls      map[string]struct{}
 	emittedResults        map[string]struct{}
-	terminal              bool
+	sessionID             string
+	terminal              *Event
+	lastModelUsage        map[string]modelUsage
+	textOpen              bool
+	turnBreak             bool
 	now                   func() time.Time
 	openCall              *runtime.ModelCall
 	openUsage             claudeUsage
@@ -268,10 +272,13 @@ func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage 
 	if err := p.flushCalls(emit); err != nil {
 		return err
 	}
-	if !p.terminal {
+	if p.terminal == nil {
 		return fmt.Errorf("claude process exited without a terminal result event")
 	}
-	return nil
+	if err := p.emitUnreportedUsage(ctx, p.lastModelUsage, emit); err != nil {
+		return err
+	}
+	return emit(*p.terminal)
 }
 
 // waitingLines bounds the queue between the reader and parser. Beyond this limit,
@@ -356,7 +363,21 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 	switch envelope.Type {
 	case "system":
 		if envelope.Subtype == "init" && envelope.SessionID != "" {
+			if p.terminal != nil && p.terminal.Kind == EventDeferred {
+				return fmt.Errorf("claude emitted %s after its deferred result", EventSessionStarted)
+			}
 			p.callStart[""] = p.now()
+			// Background task completions start a follow-up turn in the same process.
+			if p.terminal != nil && p.terminal.Kind == EventCompleted {
+				p.terminal = nil
+			}
+			if p.sessionID == envelope.SessionID {
+				if p.textOpen {
+					p.turnBreak = true
+				}
+				return nil
+			}
+			p.sessionID = envelope.SessionID
 			return emit(Event{Kind: EventSessionStarted, SessionID: envelope.SessionID})
 		}
 		if envelope.Subtype == "api_retry" && envelope.ParentToolUseID == "" {
@@ -367,8 +388,14 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 			p.callStart[""] = p.now()
 		}
 	case "stream_event":
+		if p.terminal != nil && p.terminal.Kind == EventDeferred {
+			return fmt.Errorf("claude emitted %s after its deferred result", envelope.Type)
+		}
 		return p.parseStreamEvent(envelope.Event, envelope.ParentToolUseID != "", emit)
 	case "assistant":
+		if p.terminal != nil && p.terminal.Kind == EventDeferred {
+			return fmt.Errorf("claude emitted %s after its deferred result", envelope.Type)
+		}
 		lineTime := p.lineTime(envelope.Timestamp)
 		if envelope.IsAPIErrorMessage {
 			if err := p.failCall(envelope.ParentToolUseID, envelope.Error, lineTime, emit); err != nil {
@@ -377,6 +404,9 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		}
 		return p.parseAssistant(envelope.Message, envelope.ParentToolUseID, envelope.RequestID, lineTime, emit)
 	case "user":
+		if p.terminal != nil && p.terminal.Kind == EventDeferred {
+			return fmt.Errorf("claude emitted %s after its deferred result", envelope.Type)
+		}
 		lineTime := p.lineTime(envelope.Timestamp)
 		// A prompt or tool result: that thread's next model call starts here.
 		p.callStart[envelope.ParentToolUseID] = lineTime
@@ -385,32 +415,65 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		}
 		return p.parseUser(ctx, envelope.Message, envelope.ToolUseResult, lineTime, emit)
 	case "result":
-		if envelope.Origin.Kind == "task-notification" {
-			return nil
-		}
 		if err := p.flushCalls(emit); err != nil {
 			return err
 		}
-		if err := p.emitUnreportedUsage(ctx, envelope.ModelUsage, emit); err != nil {
-			return err
+		if len(envelope.ModelUsage) > 0 {
+			p.lastModelUsage = envelope.ModelUsage
 		}
-		p.terminal = true
+		if p.textOpen {
+			p.turnBreak = true
+		}
+		if p.terminal != nil && p.terminal.Kind == EventDeferred {
+			return fmt.Errorf("duplicate Claude deferred result")
+		}
 		if envelope.StopReason == "tool_deferred" {
 			if envelope.IsError || envelope.Subtype != "success" || envelope.Deferred == nil || envelope.Deferred.ID == "" || envelope.Deferred.Name == "" || envelope.SessionID == "" {
 				return fmt.Errorf("invalid Claude deferred result")
 			}
-			return emit(Event{Kind: EventDeferred, SessionID: envelope.SessionID, Deferred: envelope.Deferred})
+			p.terminal = &Event{Kind: EventDeferred, SessionID: envelope.SessionID, Deferred: envelope.Deferred}
+			return nil
 		}
 		if envelope.IsError || envelope.Subtype != "success" {
-			message := envelope.Result
-			if message == "" {
-				message = "Claude execution failed"
-			}
-			return emit(Event{Kind: EventFailed, SafeMessage: message, Detail: resultDetail(envelope.Subtype, envelope.TerminalReason, envelope.Result, envelope.Errors)})
+			p.terminal = failedResultEvent(envelope.Subtype, envelope.TerminalReason, envelope.Result, envelope.Errors)
+			return nil
 		}
-		return emit(Event{Kind: EventCompleted, SessionID: envelope.SessionID})
+		if envelope.Origin.Kind == "task-notification" {
+			if p.terminal == nil {
+				p.terminal = &Event{Kind: EventCompleted, SessionID: cmp.Or(p.sessionID, envelope.SessionID)}
+			}
+			return nil
+		}
+		if p.terminal == nil {
+			p.terminal = &Event{Kind: EventCompleted, SessionID: envelope.SessionID}
+		}
+		return nil
 	}
 	return nil
+}
+
+func failedResultEvent(subtype, terminalReason, result string, errs []string) *Event {
+	message := result
+	if message == "" {
+		message = "Claude execution failed"
+	}
+	return &Event{
+		Kind:        EventFailed,
+		SafeMessage: message,
+		Detail:      resultDetail(subtype, terminalReason, result, errs),
+	}
+}
+
+func (p *parser) emitText(text string, emit func(Event) error) error {
+	if text == "" {
+		return nil
+	}
+	if p.turnBreak && !strings.HasPrefix(text, "\n") {
+		text = "\n\n" + text
+	}
+	p.turnBreak = false
+	p.textOpen = true
+	return emit(Event{Kind: EventTextDelta, Text: text})
 }
 
 // maxResultDetail bounds the failed result text that a process error quotes.
@@ -571,7 +634,7 @@ func (p *parser) parseStreamEvent(raw json.RawMessage, subagent bool, emit func(
 		if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
 			key := p.blockKey(event.Index)
 			p.emitted[key] += event.Delta.Text
-			return emit(Event{Kind: EventTextDelta, Text: event.Delta.Text})
+			return p.emitText(event.Delta.Text, emit)
 		}
 	case "content_block_start":
 		p.activeBlock = &contentBlockRef{messageID: p.currentMessageID, index: event.Index}
@@ -657,18 +720,14 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 			previous := p.emitted[key]
 			if previous == "" {
 				p.emitted[key] = content.Text
-				if content.Text != "" {
-					if err := emit(Event{Kind: EventTextDelta, Text: content.Text}); err != nil {
-						return err
-					}
+				if err := p.emitText(content.Text, emit); err != nil {
+					return err
 				}
 			} else if len(content.Text) > len(previous) && content.Text[:len(previous)] == previous {
 				suffix := content.Text[len(previous):]
 				p.emitted[key] = content.Text
-				if suffix != "" {
-					if err := emit(Event{Kind: EventTextDelta, Text: suffix}); err != nil {
-						return err
-					}
+				if err := p.emitText(suffix, emit); err != nil {
+					return err
 				}
 			}
 		case "tool_use":
@@ -690,6 +749,7 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 					p.openCall.End = p.now()
 				}
 			}
+			p.textOpen, p.turnBreak = false, false
 			if err := emit(Event{Kind: EventToolActivity, ToolID: content.ID, ToolName: content.Name, ToolPhase: "started", Metadata: content.Input, ParentToolID: parent}); err != nil {
 				return err
 			}
@@ -736,6 +796,7 @@ func (p *parser) parseUser(ctx context.Context, raw, toolUseResult json.RawMessa
 		}
 		// tool_use_result describes a single tool result, so it must not count twice.
 		toolUseResult = nil
+		p.textOpen, p.turnBreak = false, false
 		if err := emit(Event{
 			Kind: EventToolActivity, ToolID: content.ToolUseID, ToolName: name,
 			ToolPhase: "completed", ToolResult: result, ToolError: content.IsError,

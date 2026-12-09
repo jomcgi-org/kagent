@@ -354,3 +354,58 @@ func TestResultDetailKeepsTheEnd(t *testing.T) {
 		t.Fatalf("resultDetail() = %q", got)
 	}
 }
+
+func TestProcessDriverBackgroundTaskFollowUpTurn(t *testing.T) {
+	dir, executable := writeFakeClaude(t, `#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"m"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Started background timer."}}}'
+printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Started background timer."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-1111-4111-8111-111111111111","result_index":0}'
+printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","session_id":"11111111-1111-4111-8111-111111111111"}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"m"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Timer finished."}}}'
+printf '%s\n' '{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Timer finished."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-1111-4111-8111-111111111111","result_index":1,"origin":{"kind":"task-notification"}}'
+`)
+	d := NewProcessDriver(ProcessConfig{
+		Executable: executable, Workspace: dir,
+		MaxEventBytes: 4096, MaxStderrBytes: 1024, InterruptGrace: time.Second,
+	})
+	sink := &recordingSink{}
+	outcome, err := d.Run(t.Context(), runtime.Turn{Prompt: "start a timer"}, sink)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Failure != nil {
+		t.Fatalf("Run() outcome = %#v", outcome)
+	}
+	if len(sink.sessions) != 1 || sink.sessions[0].ContinuationID != "11111111-1111-4111-8111-111111111111" {
+		t.Errorf("sessions = %#v, want single session start", sink.sessions)
+	}
+	if got := sink.text.String(); got != "Started background timer.\n\nTimer finished." {
+		t.Errorf("text = %q, want %q", got, "Started background timer.\n\nTimer finished.")
+	}
+}
+
+func TestProcessDriverRejectsSessionIDChangeOnFollowUpInit(t *testing.T) {
+	dir, executable := writeFakeClaude(t, `#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-1111-4111-8111-111111111111","result_index":0}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222222"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"22222222-2222-4222-8222-222222222222","result_index":1,"origin":{"kind":"task-notification"}}'
+`)
+	d := NewProcessDriver(ProcessConfig{
+		Executable: executable, Workspace: dir,
+		MaxEventBytes: 4096, MaxStderrBytes: 1024, InterruptGrace: time.Second,
+	})
+	_, err := d.Run(t.Context(), runtime.Turn{Prompt: "hello"}, &recordingSink{})
+	if err == nil || !strings.Contains(err.Error(), "changed session ID") {
+		t.Fatalf("Run() error = %v, want session ID change error", err)
+	}
+}
